@@ -967,6 +967,9 @@ class MainWindow(QtWidgets.QMainWindow):
             for k, ref in (sel.get("calib_refs") or {}).items():
                 meta = project.read_attempt(path, ref)
                 meta["_results_arrays"] = project.read_calib_attempt_results(path, ref)
+                uncertainty = project.read_calib_attempt_uncertainty(path, ref)
+                if uncertainty and meta.get("result"):
+                    meta["result"]["_uncertainty"] = uncertainty
                 # A multi-panel calibration's refined shifts are embedded in
                 # the project (see append_calibration_attempt) rather than
                 # relying on whatever file path was live when the attempt was

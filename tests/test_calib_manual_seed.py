@@ -94,7 +94,7 @@ def spy_calibrate(monkeypatch):
 
     def fake(image, **kwargs):
         seen.update(kwargs)
-        return "RESULT"
+        return SimpleNamespace()  # real results also carry the uncertainty archive
     fake.__name__ = "calibrate"
 
     import inspect

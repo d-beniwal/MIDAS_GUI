@@ -33,7 +33,9 @@ the single-``/workspace``-blob v1/v2 layout):
     duplicated as raw arrays — only referenced by path + hash — except a
     live/drawn-in-tab mask that was never saved to a file, which has no path
     to hash and is embedded as-is. See ``append_calibration_attempt``/
-    ``append_integration_attempt``.
+    ``append_integration_attempt``. Calibration attempts also contain an
+    ``uncertainty`` tree: reported sigmas/flags and, when computed, the original
+    covariance, its parameter ordering/units and the final fitted observations.
 
 Every mutating write (``write_gui_workspace`` and the three
 ``append_*_attempt`` functions) builds its new content in a sibling
@@ -561,12 +563,19 @@ def append_calibration_attempt(project_path, panel_key, *, cfg, result, loader_s
     mask = cfg_copy.pop("mask", None)
     embed_mask = mask is not None and not mask_is_file_backed
     panel_arr = _panel_shifts_array(getattr(result, "_panel_unpacked", None))
+    from midas_gui.calib_uncertainty import uncertainty_snapshot
+    uncertainty = uncertainty_snapshot(result, str(cfg_copy.get("mode") or ""))
+    result_meta = sanitize_result_dict(result)
+    if result_meta is not None:
+        # Large, typed arrays belong to the uncertainty tree, not duplicated
+        # inside a JSON blob. The small backend sigma/flag fields remain there.
+        result_meta.pop("_uncertainty", None)
 
     metadata = {
         "timestamp_utc": _now_iso(),
         "panel_key": panel_key,
         "cfg": _hash_paths_in(cfg_copy),
-        "result": sanitize_result_dict(result),
+        "result": result_meta,
         "loader_state": _hash_paths_in(loader_state or {}),
         "environment": environment_snapshot(),
         "mask_present": mask is not None,
@@ -580,6 +589,7 @@ def append_calibration_attempt(project_path, panel_key, *, cfg, result, loader_s
         att.create_dataset("metadata", data=json.dumps(metadata, indent=2, default=_json_default))
         att.attrs["timestamp_utc"] = metadata["timestamp_utc"]
         att.attrs["pipeline"] = str(cfg_copy.get("mode") or "")
+        _write_uncertainty_tree(att.create_group("uncertainty"), uncertainty)
         # provenance_history: same convention/schema as the new zarr cake
         # output (see midas_gui/provenance.py) — lets tooling from the
         # mpe_wf_saxs_waxs convergence read either project's outputs the
@@ -617,6 +627,60 @@ def append_calibration_attempt(project_path, panel_key, *, cfg, result, loader_s
         grp.attrs["latest"] = name
 
     return f"/analysis/calibrate/{panel_key}/{name}"
+
+
+def _write_uncertainty_tree(group, data):
+    """Write numeric arrays/scalars as native data, including nonfinite sigma.
+
+    Matrix rows/columns follow the sibling parameter_names dataset; vector
+    blocks can also be reconstructed using refined_offsets/sizes and shapes.
+    No arrays or backend objects are stringified to JSON here.
+    """
+    for name, value in data.items():
+        if isinstance(value, dict):
+            _write_uncertainty_tree(group.create_group(name), value)
+            if name in ("sigma", "sigma_vector", "sigma_alt"):
+                from midas_gui.calib_uncertainty import parameter_unit
+                for parameter, dataset in group[name].items():
+                    dataset.attrs["unit"] = parameter_unit(parameter)
+        elif value is not None:
+            arr = np.asarray(value)
+            if arr.dtype.kind in "US":
+                group.create_dataset(name, data=arr.astype(object),
+                                     dtype=h5py.string_dtype("utf-8"))
+            else:
+                _write_array(group, name, arr)
+    # These make the record's meaning discoverable without loading datasets.
+    for name in ("schema_version", "status", "pipeline", "scope", "covariance_available"):
+        if name in data:
+            group.attrs[name] = data[name]
+    if "covariance" in group:
+        group["covariance"].attrs["coordinates"] = "physical"
+        group["covariance"].attrs["axes"] = "parameter_names (row and column)"
+        group["covariance"].attrs["units"] = "parameter_units[row] * parameter_units[column]"
+
+
+def _read_uncertainty_tree(group):
+    out = {}
+    for name, item in group.items():
+        if isinstance(item, h5py.Group):
+            out[name] = _read_uncertainty_tree(item)
+        elif h5py.check_string_dtype(item.dtype) is not None:
+            out[name] = item.asstr()[()]
+        else:
+            out[name] = item[()]
+    return out
+
+
+def read_calib_attempt_uncertainty(project_path, ref: str) -> dict:
+    """Read all saved uncertainty data without importing/running MIDAS or Qt.
+
+    Returns {} for an older attempt with no uncertainty tree. A new attempt
+    whose backend supplied no uncertainty has status='unavailable' instead.
+    """
+    with h5py.File(str(project_path), "r") as f:
+        group = f.get(f"{ref.lstrip('/')}/uncertainty")
+        return {} if group is None else _read_uncertainty_tree(group)
 
 
 def append_mask_attempt(project_path, *, cfg, mask, loader_state,

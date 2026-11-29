@@ -938,7 +938,15 @@ def run_pipeline(mode: str, image: np.ndarray, dark, cfg: dict):
             for k in ("tx", "ty", "tz"):
                 if manual.get(k) is not None:
                     kwargs[f"initial_{k}"] = float(manual[k])
-        return calibrate(image, **_supported_kwargs(calibrate, kwargs))
+        # auto.calibrate currently drops its full covariance before returning.
+        # Retain the original calculation for the project's attempt archive.
+        from midas_gui.calib_uncertainty import (
+            capture_one_shot_uncertainty, uncertainty_snapshot,
+        )
+        with capture_one_shot_uncertainty() as uncertainty:
+            result = calibrate(image, **_supported_kwargs(calibrate, kwargs))
+        result._uncertainty = uncertainty_snapshot(result, mode, uncertainty)
+        return result
 
     if mode == "first_time":
         from midas_calibrate_v2.pipelines import first_time_calibrate
