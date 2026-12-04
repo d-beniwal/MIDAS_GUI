@@ -16,6 +16,8 @@ import numpy as np
 from PyQt5 import QtCore, QtWidgets
 
 from midas_gui.constants import _LATT, H5_EXTS, _V2_TO_V1, HC_KEV_A
+from midas_gui.ge_io import (is_ge_file, read_ge_frame, read_ge_frames, ge_frame_count,
+                             mean_ge_frames)
 from midas_gui import style as S
 
 # checkmark SVG written to a temp file so the QSS image: property can use it
@@ -266,12 +268,10 @@ def _load_image(path: str | Path, data_loc: str = "exchange/data",
             dset = f[data_loc]
             data = dset[frame] if dset.ndim >= 3 else dset[...]
         return np.asarray(data, dtype=np.float32)
-    if ".ge" in p.name.lower():
-        arr = np.fromfile(str(p), dtype=np.uint16, offset=8192)
-        for side in (2048, 4096, 1024, 512):
-            if arr.size >= side * side and arr.size % (side * side) == 0:
-                return arr.reshape(-1, side, side)[frame].astype(np.float32)
-        raise ValueError(f"Cannot reshape GE file {p}")
+    if is_ge_file(p):
+        # Header-aware, seek-based single-frame read (see ge_io). ``frame``
+        # indexes the frames inside the one file, like an HDF5 stack.
+        return read_ge_frame(p, frame)
     raise ValueError(f"Unsupported format: {p.suffix}")
 
 
@@ -342,6 +342,31 @@ def read_hdf5_stack_chunk(path, dataset: str, k: int, *,
         start, end = bounds
         stack = np.asarray(dset[start:end + 1], dtype=np.float32)
         return combine(stack).astype(np.float32)
+
+
+def read_ge_stack_chunk(path, k: int, *, chunk_size: Optional[int] = None,
+                        op: str = "mean", raw_start: Optional[int] = None,
+                        raw_end: Optional[int] = None):
+    """One combined frame — chunk ``k`` — out of a raw ``.geN`` file's frames,
+    reading ONLY that chunk's bytes.
+
+    The GE counterpart of ``read_hdf5_stack_chunk`` with identical chunking
+    (``_stack_chunk_bounds``), ``op`` and ``raw_start``/``raw_end`` semantics,
+    so a GE scan and an HDF5 scan of the same shape produce the same frame
+    ids and counts.  Returns a 2-D float32 array, or ``None`` past the last
+    chunk.
+    """
+    combine = _COMBINE_OPS.get(op, _COMBINE_OPS["mean"])
+    n = ge_frame_count(path)
+    bounds = _stack_chunk_bounds(n, k, chunk_size=chunk_size,
+                                 raw_start=raw_start, raw_end=raw_end)
+    if bounds is None:
+        return None
+    start, end = bounds
+    stack = read_ge_frames(path, start, end + 1)
+    if stack.shape[0] == 1:
+        return stack[0]
+    return combine(stack).astype(np.float32)
 
 
 def read_hdf5_stack_combined(path, dataset: str, *, chunk_size: Optional[int] = None,
@@ -1551,6 +1576,8 @@ def source_kind(path) -> str:
         return "folder"
     if is_h5(path):
         return "hdf5"
+    if is_ge_file(path):
+        return "ge"
     return "file"
 
 
@@ -1562,6 +1589,7 @@ def average_field(kind: str, path: str, dataset: str = "exchange/data",
       "file"   — a single image file; if it holds a 3-D stack, mean [start..end].
       "folder" — a folder or *.tif glob; mean frames [start..end] across files.
       "hdf5"   — mean dataset[start..end+1] if 3-D, else the 2-D dataset.
+      "ge"     — a raw .geN file: mean of frames [start..end] (seek-read).
 
     idx_end = -1 means "through the last frame" (inclusive).
     """
@@ -1591,6 +1619,10 @@ def average_field(kind: str, path: str, dataset: str = "exchange/data",
             acc = a if acc is None else acc + a
             n += 1
         return acc / max(n, 1)
+
+    if kind == "ge":
+        s, e = _slice(ge_frame_count(path))
+        return mean_ge_frames(path, s, e + 1)
 
     # single file
     arr = _load_image(path).astype(np.float64)
@@ -1634,6 +1666,10 @@ def read_frame_range(kind: str, path: str, dataset: str = "exchange/data",
             a = a[0] if a.ndim == 3 else a       # guard multi-page file in a folder
             frames.append(a)
         return np.stack(frames, axis=0)
+
+    if kind == "ge":
+        s, e = _slice(ge_frame_count(path))
+        return read_ge_frames(path, s, e + 1)
 
     # single file
     arr = _load_image(path).astype(np.float32)

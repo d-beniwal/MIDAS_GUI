@@ -73,7 +73,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                    help="Output rebin bin size, in --rebin-unit")
 
     p.add_argument("--source-type", required=True,
-                   choices=["tiff_glob", "hdf5", "tiff_list", "hdf5_stack_glob"])
+                   choices=["tiff_glob", "hdf5", "tiff_list", "hdf5_stack_glob",
+                            "ge", "ge_stack_glob"])
     p.add_argument("--source-path", help="Folder/glob (tiff_glob) or file path (hdf5)")
     p.add_argument("--source-paths", nargs="+",
                    help="Explicit file list (tiff_list / hdf5_stack_glob)")
@@ -215,6 +216,16 @@ def _source_cfg(args) -> dict:
         return {"type": "hdf5_stack_glob", "paths": list(args.source_paths),
                 "dataset": args.dataset,
                 "frame_start": args.frame_start, "frame_end": args.frame_end, **combine}
+    if args.source_type == "ge":
+        if not args.source_path:
+            raise SystemExit("--source-path is required for --source-type ge")
+        return {"type": "ge", "path": args.source_path,
+                "frame_start": args.frame_start, "frame_end": args.frame_end, **combine}
+    if args.source_type == "ge_stack_glob":
+        if not args.source_paths:
+            raise SystemExit("--source-paths is required for --source-type ge_stack_glob")
+        return {"type": "ge_stack_glob", "paths": list(args.source_paths),
+                "frame_start": args.frame_start, "frame_end": args.frame_end, **combine}
     raise SystemExit(f"Unknown --source-type: {args.source_type}")
 
 
@@ -260,9 +271,13 @@ def _load_field(path, dataset=None):
     """
     if not path:
         return None
-    from midas_gui.helpers import _load_image, average_field, is_h5
+    from midas_gui.helpers import _load_image, average_field, is_h5, is_ge_file
     if dataset and is_h5(path):
         return average_field("hdf5", str(path), dataset)
+    if is_ge_file(path):
+        # A raw GE dark/bright is usually a multi-frame stack: its mean, not
+        # frame 0 (which is what _load_image alone would hand back).
+        return average_field("ge", str(path))
     return _load_image(path)
 
 

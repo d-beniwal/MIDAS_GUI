@@ -463,6 +463,9 @@ class HydraFieldSelector(QtWidgets.QGroupBox):
                 return len(_collect_frame_paths(path))
             if not Path(path).exists():
                 return 0
+            if kind == "ge":
+                from midas_gui.ge_io import ge_frame_count
+                return ge_frame_count(path)
             if path.lower().endswith((".tif", ".tiff")):
                 import tifffile
                 with tifffile.TiffFile(path) as tf:

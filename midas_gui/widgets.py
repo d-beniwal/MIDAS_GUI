@@ -49,7 +49,7 @@ from midas_gui.helpers import (
     _NoScrollSpinBox, _NoScrollDoubleSpinBox, _fspin, _twocol, _browse,
     is_h5, _NoScrollComboBox, _load_image, _collect_frame_paths,
     apply_field_corrections, new_temp_h5_path, save_stack_h5,
-    detect_geometry_from_path, source_kind, display_text_for_paths,
+    detect_geometry_from_path, source_kind, display_text_for_paths, is_ge_file,
     _apply_im_trans, is_dark_like_name, warn_if_path_missing,
     path_is_missing, _folder_format_groups, radial_spline_values,
     best_default_dataset_index, FrameCache, probe_h5, h5_probe_cached,
@@ -3833,6 +3833,9 @@ class FieldSelector(QtWidgets.QGroupBox):
                 return len(_collect_frame_paths(raw))
             if not Path(raw).exists():
                 return 0
+            if kind == "ge":
+                from midas_gui.ge_io import ge_frame_count
+                return ge_frame_count(raw)
             if raw.lower().endswith((".tif", ".tiff")):
                 import tifffile
                 with tifffile.TiffFile(raw) as tf:
@@ -4532,7 +4535,7 @@ class DataLoaderPanel(QtWidgets.QWidget):
         # only the Data Viewer turns this on (see helpers._folder_format_groups).
         self._folder_format_filter = folder_format_filter
         self._folder_format = None   # selected group label, or None = "All"
-        self._stack = self._paths = self._h5 = None
+        self._stack = self._paths = self._h5 = self._ge = None
         self._nframes = 0
         # Slow-storage handling (see async_io.AdaptiveCall / helpers.FrameCache):
         # file probes run on a worker thread and the GUI waits at most this long
@@ -5147,11 +5150,12 @@ class DataLoaderPanel(QtWidgets.QWidget):
             return
         from pathlib import Path
         raw = self._raw_source()
-        if isinstance(raw, str) and is_h5(raw) and Path(raw).is_file():
+        if isinstance(raw, str) and (is_h5(raw) or is_ge_file(raw)) and Path(raw).is_file():
             self._combine_row.setVisible(True)
             return
         paths = raw if isinstance(raw, list) else (_collect_frame_paths(raw) if raw else [])
-        self._combine_row.setVisible(bool(paths) and any(is_h5(p) for p in paths))
+        self._combine_row.setVisible(
+            bool(paths) and any(is_h5(p) or is_ge_file(p) for p in paths))
 
     def _on_path_changed(self, p: str):
         from pathlib import Path
@@ -5314,7 +5318,7 @@ class DataLoaderPanel(QtWidgets.QWidget):
         is set."""
         self._clear_external()
         self._load_seq += 1             # drop any in-flight HDF5 probe
-        self._stack = self._paths = self._h5 = None
+        self._stack = self._paths = self._h5 = self._ge = None
         self._reset_buffer()
         self._external = provider
         provider.bufferInvalidated.connect(self._on_external_invalidated)
@@ -5400,7 +5404,7 @@ class DataLoaderPanel(QtWidgets.QWidget):
             self.dataChanged.emit()
             return
         try:
-            self._stack = self._paths = self._h5 = None; self._nframes = 0
+            self._stack = self._paths = self._h5 = self._ge = None; self._nframes = 0
             self._load_seq += 1           # supersedes any in-flight HDF5 probe
             self._fcache.clear()          # frames of the previous source
             self._ds_combo.setToolTip("")
@@ -5424,6 +5428,14 @@ class DataLoaderPanel(QtWidgets.QWidget):
             elif is_h5(raw):
                 self._load_h5(raw)
                 return
+            elif is_ge_file(raw):
+                # Raw GE binary: header-parsed layout, frames read lazily by
+                # seek (a 1441-frame file is 12 GB — never read it whole).
+                from midas_gui.ge_io import ge_layout
+                lay = ge_layout(raw)
+                self._ge = (raw, lay.n_frames); self._nframes = lay.n_frames
+                kind = (f"GE {lay.n_frames} × {lay.ncols} × {lay.nrows}"
+                        + (f"  ({lay.note})" if lay.note else ""))
             else:
                 import tifffile
                 arr = np.asarray(tifffile.imread(raw))
@@ -5685,7 +5697,7 @@ class DataLoaderPanel(QtWidgets.QWidget):
         read took ``_SLOW_READ_S``+), so local disks never pay for read-ahead.
         One worker at a time; a source change (``FrameCache.gen``) aborts it."""
         if (self._mode != "stack" or self._prefetching or self._nframes <= 1
-                or (self._h5 is None and self._paths is None)
+                or (self._h5 is None and self._paths is None and self._ge is None)
                 or self._last_read_s < self._SLOW_READ_S):
             return
         step = 1 if i >= self._last_nav else -1
@@ -5697,15 +5709,17 @@ class DataLoaderPanel(QtWidgets.QWidget):
         self._prefetching = True
         import threading
         threading.Thread(target=self._prefetch_worker,
-                         args=(self._fcache.gen, self._h5, self._paths, idxs),
+                         args=(self._fcache.gen, self._h5, self._paths, idxs, self._ge),
                          daemon=True).start()
 
     def _frame_key(self, i: int):
         if self._h5 is not None:
             return ("h5", self._h5[0], self._h5[1], i)
+        if self._ge is not None:
+            return ("ge", self._ge[0], i)
         return ("p", self._paths[i])
 
-    def _prefetch_worker(self, gen, h5, paths, idxs) -> None:
+    def _prefetch_worker(self, gen, h5, paths, idxs, ge=None) -> None:
         try:
             if h5 is not None:
                 path, dset, _ = h5
@@ -5716,6 +5730,11 @@ class DataLoaderPanel(QtWidgets.QWidget):
                             break
                         self._fcache.put(("h5", path, dset, j),
                                          read_h5_frame_native(d, j), gen=gen)
+            elif ge is not None:
+                for j in idxs:
+                    if gen != self._fcache.gen:
+                        break
+                    self._fcache.put(("ge", ge[0], j), _load_image(ge[0], frame=j), gen=gen)
             else:
                 for j in idxs:
                     if gen != self._fcache.gen:
@@ -5739,7 +5758,7 @@ class DataLoaderPanel(QtWidgets.QWidget):
             return np.asarray(frame, dtype=np.float32)
         if self._stack is not None:
             return np.asarray(self._stack[i], dtype=np.float32)
-        if self._paths is not None or self._h5 is not None:
+        if self._paths is not None or self._h5 is not None or self._ge is not None:
             key = self._frame_key(i)
             raw = self._fcache.get(key)
             if raw is None:
@@ -5749,6 +5768,8 @@ class DataLoaderPanel(QtWidgets.QWidget):
                     path, dset, _ = self._h5
                     with open_h5_read(path) as f:
                         raw = read_h5_frame_native(f[dset], i)
+                elif self._ge is not None:
+                    raw = _load_image(self._ge[0], frame=i)
                 else:
                     raw = _load_image(self._paths[i])
                 self._last_read_s = time.perf_counter() - t0
@@ -5853,7 +5874,7 @@ class DataLoaderPanel(QtWidgets.QWidget):
             self._live_src.connectionChanged.connect(self._on_live_connection)
             self._live_src.error.connect(self._on_live_error)
         self._load_seq += 1             # drop any in-flight HDF5 probe
-        self._stack = self._paths = self._h5 = None
+        self._stack = self._paths = self._h5 = self._ge = None
         self._nframes = 0
         if self._buffer_active:
             n = self._buffer_n_spin.value()
@@ -6042,6 +6063,9 @@ class DataLoaderPanel(QtWidgets.QWidget):
             path, dset, _ = self._h5
             with h5py.File(path, "r") as f:
                 return np.asarray(f[dset][()])
+        if self._ge is not None:
+            from midas_gui.ge_io import read_ge_frames
+            return read_ge_frames(self._ge[0])
         if self._paths is not None:
             frames = [self._get_frame(i) for i in range(self._nframes)]
             return np.stack(frames, axis=0)
@@ -6060,7 +6084,8 @@ class DataLoaderPanel(QtWidgets.QWidget):
         with self._buffer_lock:
             if self._buffer_frozen and self._buffer:
                 return "buffer"
-        if self._stack is not None or self._h5 is not None or self._paths is not None:
+        if (self._stack is not None or self._h5 is not None or self._ge is not None
+                or self._paths is not None):
             return "loaded"
         return "none"
 
@@ -6112,6 +6137,11 @@ class DataLoaderPanel(QtWidgets.QWidget):
                 for lo in range(start, end, batch_size):
                     hi = min(lo + batch_size, end)
                     yield np.asarray(dset[lo:hi], dtype=np.float32)
+            return
+        if self._ge is not None:
+            from midas_gui.ge_io import read_ge_frames
+            for lo in range(start, end, batch_size):
+                yield read_ge_frames(self._ge[0], lo, min(lo + batch_size, end))
             return
         if self._paths is not None:
             for lo in range(start, end, batch_size):
@@ -6271,6 +6301,18 @@ class DataLoaderPanel(QtWidgets.QWidget):
                 # branch); passing it through meant end=0 -> one frame.
                 cfg["frame_end"] = self._fr_end.value() or None
             return cfg
+        if isinstance(raw, str) and is_ge_file(raw) and Path(raw).is_file():
+            # A single raw GE file: same shape as the single-file HDF5 case
+            # (its frames are the stack; frame_start/end are raw frames).
+            cfg = {"type": "ge", "path": raw,
+                   "chunk_size": (self._combine_chunk.value() or None)
+                                if hasattr(self, "_combine_chunk") else None,
+                   "combine_op": (self._combine_op_combo.currentData()
+                                 if hasattr(self, "_combine_op_combo") else "mean")}
+            if self._unify_combine:
+                cfg["frame_start"] = self._fr_start.value()
+                cfg["frame_end"] = self._fr_end.value() or None
+            return cfg
         paths = raw if isinstance(raw, list) else (_collect_frame_paths(raw) if raw else [])
         # Drop dark acquisitions swept in by a folder/stem selection (the
         # beamline stores them alongside the scan they bracket) — see
@@ -6297,6 +6339,16 @@ class DataLoaderPanel(QtWidgets.QWidget):
                                  if hasattr(self, "_combine_op_combo") else "mean")}
             if self._unify_combine:
                 cfg["frame_start"], cfg["frame_end"] = self._frame_number_bounds(h5_paths)
+            return cfg
+        ge_paths = sorted(p for p in paths if is_ge_file(p))
+        if ge_paths:
+            cfg = {"type": "ge_stack_glob", "paths": ge_paths,
+                   "chunk_size": (self._combine_chunk.value() or None)
+                                if hasattr(self, "_combine_chunk") else None,
+                   "combine_op": (self._combine_op_combo.currentData()
+                                 if hasattr(self, "_combine_op_combo") else "mean")}
+            if self._unify_combine:
+                cfg["frame_start"], cfg["frame_end"] = self._frame_number_bounds(ge_paths)
             return cfg
         if isinstance(raw, list):
             # `paths`, not `raw`: the dark-stripping above rebinds `paths`,
@@ -6412,6 +6464,11 @@ class DataLoaderPanel(QtWidgets.QWidget):
                 if counts is not None and len(counts) == len(paths):
                     cum = np.cumsum([0] + list(counts))
                     i0, i1 = int(cum[i0]), int(cum[i1])
+            elif cfg.get("type") == "ge_stack_glob" and paths and len(paths) == len(nums):
+                counts = self._ge_multi_file_counts(paths, cfg.get("chunk_size"))
+                if counts is not None and len(counts) == len(paths):
+                    cum = np.cumsum([0] + list(counts))
+                    i0, i1 = int(cum[i0]), int(cum[i1])
             return (i0, i1, stride)
         if not self._fr_start.isEnabled():
             # Single-file hdf5 source (see _autofill_frame_range): start/end
@@ -6439,6 +6496,27 @@ class DataLoaderPanel(QtWidgets.QWidget):
         except Exception:
             return None
 
+    @staticmethod
+    def _ge_multi_file_counts(paths, chunk_size):
+        """GE counterpart of ``_hdf5_multi_file_counts`` — per-file
+        combined-frame count from the file headers alone."""
+        try:
+            from midas_gui.workers import _GEStackGlobSource
+            src = _GEStackGlobSource(paths, chunk_size=chunk_size)
+            src._ensure_stats()
+            return src._counts
+        except Exception:
+            return None
+
+    @staticmethod
+    def _single_ge_raw_count(path) -> int:
+        """True frame count of one GE file (header only); 0 if unreadable."""
+        try:
+            from midas_gui.ge_io import ge_frame_count
+            return int(ge_frame_count(path))
+        except Exception:
+            return 0
+
     def _uneven_subframe_warning(self, cfg) -> str:
         """``""`` or a warning that the selected files hold different
         numbers of raw sub-frames.
@@ -6451,12 +6529,15 @@ class DataLoaderPanel(QtWidgets.QWidget):
         file list and silently produces output frames of unequal weight, so
         it is worth saying before a run rather than after.
         """
-        if not cfg or cfg.get("type") != "hdf5_stack_glob":
+        if not cfg or cfg.get("type") not in ("hdf5_stack_glob", "ge_stack_glob"):
             return ""
         paths = cfg.get("paths") or []
         if len(paths) < 2:
             return ""
-        counts = self._hdf5_multi_file_raw_counts(paths, cfg.get("dataset"))
+        if cfg.get("type") == "ge_stack_glob":
+            counts = [self._single_ge_raw_count(p) for p in paths]
+        else:
+            counts = self._hdf5_multi_file_raw_counts(paths, cfg.get("dataset"))
         if not counts or len(set(counts)) < 2:
             return ""
         lo, hi = min(counts), max(counts)
@@ -6601,7 +6682,7 @@ class DataLoaderPanel(QtWidgets.QWidget):
                 self._set_frame_hint(
                     f"start/end = file numbers ({len(nums)} files: {pfx}"
                     f"{min(nums):06d} … {pfx}{max(nums):06d}), end inclusive.{extra}")
-            elif cfg.get("type") == "hdf5" and cfg.get("path"):
+            elif cfg.get("type") in ("hdf5", "ge") and cfg.get("path"):
                 froot, num, _tag = froot_and_frame_num(Path(cfg["path"]).stem, -1)
                 shown = num if num >= 0 else 0
                 if self._unify_combine:
@@ -6610,14 +6691,15 @@ class DataLoaderPanel(QtWidgets.QWidget):
                     # file's own raw sub-frames directly (0-based, inclusive),
                     # applied BEFORE "Combine sub-frames" below chunks
                     # whatever survives the filter.
-                    n_raw = self._single_hdf5_raw_count(cfg["path"], cfg.get("dataset", "frames"))
+                    n_raw = (self._single_ge_raw_count(cfg["path"]) if cfg["type"] == "ge"
+                             else self._single_hdf5_raw_count(cfg["path"], cfg.get("dataset", "frames")))
                     hi = max(n_raw - 1, 0)
                     self._fr_start.setRange(0, hi); self._fr_end.setRange(0, hi)
                     if reset_values:
                         # Start at 1 when frame 0 is a blank arming frame --
                         # see _first_raw_frame_is_blank. The user can still
                         # type 0 to get it back; this only moves the default.
-                        lo0 = 1 if (hi >= 1 and self._first_raw_frame_is_blank(
+                        lo0 = 1 if (cfg["type"] == "hdf5" and hi >= 1 and self._first_raw_frame_is_blank(
                             cfg["path"], cfg.get("dataset", "frames"))) else 0
                         self._fr_start.setValue(lo0); self._fr_end.setValue(hi)
                         self._fr_stride.setValue(1)

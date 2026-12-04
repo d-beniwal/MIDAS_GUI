@@ -2521,6 +2521,10 @@ class BatchTab(QtWidgets.QWidget):
             elif src_cfg["type"] == "hdf5_stack_glob":
                 a += ["--source-type", "hdf5_stack_glob", "--source-paths", *gpaths,
                       "--dataset", src_cfg.get("dataset", "exchange/data")]
+            elif src_cfg["type"] == "ge":
+                a += ["--source-type", "ge", "--source-path", src_cfg["path"]]
+            elif src_cfg["type"] == "ge_stack_glob":
+                a += ["--source-type", "ge_stack_glob", "--source-paths", *gpaths]
             else:
                 a += ["--source-type", "tiff_list", "--source-paths", *gpaths]
             return a + ["--out-dir", str(gdir)]

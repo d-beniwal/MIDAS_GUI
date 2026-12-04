@@ -14,7 +14,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 
 from midas_gui.constants import _SENTINELS, DEFAULT_CALIBRANT_TIF
-from midas_gui.helpers import (_load_image, _fspin, _NoScrollSpinBox, _browse, is_h5,
+from midas_gui.helpers import (_load_image, is_ge_file, _fspin, _NoScrollSpinBox, _browse, is_h5,
                                _NoScrollComboBox, list_h5_datasets,
                                widgets_to_dict, apply_dict_to_widgets,
                                new_temp_h5_path, save_stack_h5,
@@ -944,15 +944,14 @@ class MaskTab(QtWidgets.QWidget):
             except Exception:
                 return (None, 1, None)
             return ("h5", int(shape0), dloc) if ndim >= 3 else (None, 1, None)
-        if ".ge" in Path(path).name.lower():
-            n_bytes = Path(path).stat().st_size - 8192
-            if n_bytes <= 0:
+        if is_ge_file(path):
+            # Header-aware count (EDF / ADEPT header, else file-size rule) —
+            # the same layout MIDAS's own GE reader uses.
+            try:
+                from midas_gui.ge_io import ge_frame_count
+                return ("ge", int(ge_frame_count(path)), None)
+            except Exception:
                 return (None, 1, None)
-            n_pixels = n_bytes // 2   # uint16
-            for side in (2048, 4096, 1024, 512):
-                if n_pixels >= side * side and n_pixels % (side * side) == 0:
-                    return ("ge", n_pixels // (side * side), None)
-            return (None, 1, None)
         return (None, 1, None)
 
     def _get_frame_array(self, idx: int) -> np.ndarray:
@@ -1095,9 +1094,15 @@ class MaskTab(QtWidgets.QWidget):
 
         self._stat_prog.setText("Computing mask…")
         stack_paths, stack_hdf5 = self._stack_source()
+        stack_ge = None
+        if len(stack_paths) == 1 and is_ge_file(stack_paths[0]):
+            # One raw GE file is a frame STACK (like a 3-D HDF5 dataset), not
+            # one frame; stride applies inside it.
+            stack_ge = (stack_paths[0], max(1, self._stride_spin.value()))
+            stack_paths = []
         self._mask_worker = MaskComputeWorker(
             self._image, thresh_mask, methods,
-            stack_paths=stack_paths, stack_hdf5=stack_hdf5,
+            stack_paths=stack_paths, stack_hdf5=stack_hdf5, stack_ge=stack_ge,
             calib_result=self._calib_result, parent=self)
         self._mask_worker.progress.connect(self._stat_prog.setText)
         self._mask_worker.finished.connect(self._on_mask_done)

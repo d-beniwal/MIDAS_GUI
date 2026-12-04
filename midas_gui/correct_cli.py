@@ -103,7 +103,9 @@ def _load_field(path):
     both entry points."""
     if not path:
         return None
-    from midas_gui.helpers import _load_image
+    from midas_gui.helpers import _load_image, average_field, is_ge_file
+    if is_ge_file(path):
+        return average_field("ge", str(path))      # mean of the GE stack
     return _load_image(path)
 
 

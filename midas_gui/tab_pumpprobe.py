@@ -765,7 +765,7 @@ class PumpProbeTab(QtWidgets.QWidget):
         self._bkg_file.setPlaceholderText("or a separate image file (overrides frame #)")
         fb = QtWidgets.QToolButton(); fb.setText("…")
         fb.clicked.connect(lambda: self._bkg_file.setText(
-            _browse(self, "Background image", "Images (*.tif *.tiff *.h5 *.hdf5);;All (*)") or ""))
+            _browse(self, "Background image", "Images (*.tif *.tiff *.h5 *.hdf5 *.ge*);;All (*)") or ""))
         fl = QtWidgets.QHBoxLayout(); fl.setSpacing(4)
         fl.addWidget(self._bkg_file, 1); fl.addWidget(fb)
         v.addLayout(fl)

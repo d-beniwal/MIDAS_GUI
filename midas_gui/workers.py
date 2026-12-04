@@ -36,7 +36,8 @@ from midas_gui import provenance
 from midas_gui import settings
 from midas_gui.helpers import (
     _load_image, _apply_im_trans, _build_spec, average_field,
-    apply_field_corrections, read_hdf5_stack_chunk, load_profile_file,
+    apply_field_corrections, read_hdf5_stack_chunk, read_ge_stack_chunk,
+    load_profile_file,
     _LogStream, reduce_frames_batched, CORRECTION_SUFFIX, CORRECTION_EXT)
 
 
@@ -1093,13 +1094,14 @@ class _MaskComputeWorkerImpl(QtCore.QThread):
     failed   = QtCore.pyqtSignal(str)
 
     def __init__(self, image, base_mask, methods, *, stack_paths=None,
-                 stack_hdf5=None, calib_result=None, parent=None):
+                 stack_hdf5=None, stack_ge=None, calib_result=None, parent=None):
         super().__init__(parent)
         self._image = image              # always raw detector-space
         self._base = base_mask
         self._methods = methods          # dict of {name: params or False}
         self._stack_paths = stack_paths
         self._stack_hdf5 = stack_hdf5    # (path, dataset, stride) for a 3-D HDF5 stack
+        self._stack_ge = stack_ge        # (path, stride) for a multi-frame raw GE file
         self._result = calib_result
 
     def run(self):
@@ -1133,6 +1135,17 @@ class _MaskComputeWorkerImpl(QtCore.QThread):
                                 f"HDF5 dataset '{dset}' is {ds.ndim}-D; need a 2-D image "
                                 "or a 3-D (time, y, x) sequence.")
                     self.progress.emit(f"HDF5 stack: {stack.shape[0]} frame(s) "
+                                       f"of {stack.shape[1]}×{stack.shape[2]}")
+                elif self._stack_ge:
+                    from midas_gui.ge_io import ge_layout, read_ge_frame
+                    path, stride = self._stack_ge
+                    stride = max(1, int(stride))
+                    n = ge_layout(path).n_frames
+                    self.progress.emit(f"Loading GE stack (stride {stride}, "
+                                       f"{len(range(0, n, stride))} of {n} frames)…")
+                    stack = np.stack([read_ge_frame(path, i) for i in range(0, n, stride)],
+                                     axis=0)
+                    self.progress.emit(f"GE stack: {stack.shape[0]} frame(s) "
                                        f"of {stack.shape[1]}×{stack.shape[2]}")
                 elif self._stack_paths:
                     self.progress.emit(f"Loading {len(self._stack_paths)} frames…")
@@ -2404,6 +2417,20 @@ def _open_source_cfg(cfg):
         return _HDF5StackGlobSource(
             paths, cfg.get("dataset", "exchange/data"),
             chunk_size=cfg.get("chunk_size") or None, op=cfg.get("combine_op", "mean"))
+    if cfg["type"] == "ge":
+        # One raw .geN file: frame_start/frame_end are a 0-based inclusive
+        # RAW-FRAME range inside it (same overload as the single-file
+        # "hdf5" type above).
+        return _GEStackGlobSource(
+            [cfg["path"]], chunk_size=cfg.get("chunk_size") or None,
+            op=cfg.get("combine_op", "mean"),
+            raw_start=cfg.get("frame_start"), raw_end=cfg.get("frame_end"))
+    if cfg["type"] == "ge_stack_glob":
+        paths = _filter_paths_by_frame_number(
+            cfg["paths"], cfg.get("frame_start"), cfg.get("frame_end"))
+        return _GEStackGlobSource(
+            paths, chunk_size=cfg.get("chunk_size") or None,
+            op=cfg.get("combine_op", "mean"))
     raise ValueError(f"Unknown source type: {cfg['type']}")
 
 
@@ -4247,6 +4274,127 @@ class _HDF5StackGlobSource:
         raise IndexError(idx)
 
 
+class _GEStackGlobSource:
+    """Frames of one or more raw GE files (``*.ge1`` … ``*.ge5``,
+    ``*.edf.geN``), each file's frames combined per ``chunk_size``/``op`` —
+    the raw-binary counterpart of ``_HDF5StackGlobSource`` and deliberately
+    the same shape: a scan point is usually ONE multi-frame ``.ge`` file
+    (1441 frames of a 12 GB rotation scan), so ``n_frames`` is the flattened
+    count of combined frames over all files, derived from each file's header
+    alone (``ge_io.ge_layout`` — no pixel read), and ``get(idx)`` reads only
+    the owning chunk's bytes.  Frame ids follow the HDF5 convention (the
+    file stem, plus ``.frame_<start>_<end>`` when a file yields several
+    chunks) so outputs and waterfall labels read the same either way.
+
+    ``raw_start``/``raw_end`` are a 0-based inclusive raw-frame filter
+    applied to EVERY file, exactly as ``_HDF5StackGlobSource`` does for its
+    single-file case.  Each file restarts its rotation at OME_START, so
+    ``raw_window_for_index`` is file-local.
+    """
+
+    def __init__(self, paths, *, chunk_size=None, op: str = "mean",
+                 raw_start=None, raw_end=None):
+        self._paths = [Path(p) for p in paths]
+        self._chunk_size = chunk_size
+        self._op = op
+        self._raw_start = raw_start
+        self._raw_end = raw_end
+        self._counts = None          # combined frames per file
+        self._raw_ns = None          # TRUE raw frame count per file
+        self._cache = {}
+
+    def _raw_bounds(self, n: int) -> tuple:
+        lo = max(0, self._raw_start) if self._raw_start is not None else 0
+        hi = min(n - 1, self._raw_end) if self._raw_end is not None else n - 1
+        return lo, hi
+
+    def _stat(self, i: int) -> tuple:
+        from midas_gui.ge_io import ge_frame_count
+        try:
+            n = int(ge_frame_count(self._paths[i]))
+        except Exception:
+            return 1, 1     # unreadable file — get() surfaces the real error
+        lo, hi = self._raw_bounds(n)
+        n_eff = hi - lo + 1
+        if not self._chunk_size:
+            return (1 if n_eff > 0 else 0), n
+        size = int(self._chunk_size)
+        return (max(1, -(-n_eff // size)) if n_eff > 0 else 0), n
+
+    def _ensure_stats(self) -> None:
+        if self._counts is None:
+            stats = [self._stat(i) for i in range(len(self._paths))]
+            self._counts = [s[0] for s in stats]
+            self._raw_ns = [s[1] for s in stats]
+
+    @property
+    def n_frames(self) -> int:
+        self._ensure_stats()
+        return sum(self._counts)
+
+    def _chunk_range(self, k: int, n_raw: int) -> tuple:
+        lo, hi = self._raw_bounds(n_raw)
+        if not self._chunk_size:
+            return lo, hi
+        size = int(self._chunk_size)
+        start = lo + k * size
+        return start, min(start + size, hi + 1) - 1
+
+    def _fid(self, p: Path, k: int, n_chunks: int, n_raw: int) -> str:
+        if n_chunks == 1:
+            return p.stem
+        start, end = self._chunk_range(k, n_raw)
+        return f"{p.stem}.frame_{start}_{end}"
+
+    def _combined_one(self, i: int, k: int):
+        key = (i, k)
+        cached = self._cache.get(key)
+        if cached is None:
+            cached = read_ge_stack_chunk(
+                self._paths[i], k, chunk_size=self._chunk_size, op=self._op,
+                raw_start=self._raw_start, raw_end=self._raw_end)
+            if cached is None:
+                return None
+            self._cache = {key: cached}   # one chunk at a time
+        return cached
+
+    def raw_window_for_index(self, idx: int) -> tuple:
+        """Inclusive, file-local raw-frame ``(start, end)`` combined frame
+        ``idx`` was built from — what ``cake_params.omega_for_window`` turns
+        into an angle."""
+        self._ensure_stats()
+        remaining = idx
+        for i in range(len(self._paths)):
+            if remaining < self._counts[i]:
+                return self._chunk_range(remaining, self._raw_ns[i])
+            remaining -= self._counts[i]
+        raise IndexError(idx)
+
+    def __iter__(self):
+        self._ensure_stats()
+        for i, p in enumerate(self._paths):
+            n_here, n_raw = self._counts[i], self._raw_ns[i]
+            for k in range(n_here):
+                img = self._combined_one(i, k)
+                if img is None:
+                    break
+                yield self._fid(p, k, n_here, n_raw), img.astype(np.float64)
+
+    def get(self, idx: int):
+        self._ensure_stats()
+        remaining = idx
+        for i, p in enumerate(self._paths):
+            n_here = self._counts[i]
+            if remaining < n_here:
+                img = self._combined_one(i, remaining)
+                if img is None:
+                    raise IndexError(idx)
+                return (self._fid(p, remaining, n_here, self._raw_ns[i]),
+                        img.astype(np.float64))
+            remaining -= n_here
+        raise IndexError(idx)
+
+
 class FolderMonitorWorker(QtCore.QThread):
     """Watch a folder for new TIFF frames and integrate only the new ones.
 
@@ -4406,7 +4554,9 @@ def frame_unit_for_cfg(source_cfg) -> str:
     kind = (source_cfg or {}).get("type")
     if kind == "hdf5":
         return "sub-frame in this HDF5 file"
-    if kind == "hdf5_stack_glob":
+    if kind == "ge":
+        return "frame in this GE file"
+    if kind in ("hdf5_stack_glob", "ge_stack_glob"):
         return "file (each combined to one frame)"
     if kind in ("tiff_list", "tiff_glob"):
         return "file"

@@ -237,12 +237,12 @@ class CorrectionsTab(QtWidgets.QWidget):
         root.addWidget(right, stretch=1)
 
     def _browse_gain_ref(self):
-        p = _browse(self, "Open reference (clean) frame", "Images (*.tif *.tiff *.h5 *.hdf5);;All (*)",
+        p = _browse(self, "Open reference (clean) frame", "Images (*.tif *.tiff *.h5 *.hdf5 *.ge*);;All (*)",
                     start_dir=browse_start_dir(self._gain_ref_ed.text()))
         if p: self._gain_ref_ed.setText(p); self._load_gain_ref()
 
     def _browse_gain_drift(self):
-        p = _browse(self, "Open drifted frame", "Images (*.tif *.tiff *.h5 *.hdf5);;All (*)",
+        p = _browse(self, "Open drifted frame", "Images (*.tif *.tiff *.h5 *.hdf5 *.ge*);;All (*)",
                     start_dir=browse_start_dir(self._gain_drift_ed.text()))
         if p: self._gain_drift_ed.setText(p); self._load_gain_drift()
 
@@ -338,7 +338,7 @@ class CorrectionsTab(QtWidgets.QWidget):
         if p: self._img_ed.setText(p); self._load_img()
 
     def _browse_empty(self):
-        p = _browse(self, "Open empty-cell frame", "Images (*.tif *.tiff *.h5 *.hdf5);;All (*)",
+        p = _browse(self, "Open empty-cell frame", "Images (*.tif *.tiff *.h5 *.hdf5 *.ge*);;All (*)",
                     start_dir=browse_start_dir(self._empty_ed.text()))
         if p: self._empty_ed.setText(p)
 

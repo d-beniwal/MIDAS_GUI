@@ -2337,6 +2337,10 @@ class HydraBatchPage(QtWidgets.QWidget):
             a = ["--source-type", "hdf5_stack_glob",
                  "--source-paths", *cfg["paths"],
                  "--dataset", cfg.get("dataset", "exchange/data")]
+        elif kind == "ge":
+            a = ["--source-type", "ge", "--source-path", cfg["path"]]
+        elif kind == "ge_stack_glob":
+            a = ["--source-type", "ge_stack_glob", "--source-paths", *cfg["paths"]]
         else:
             a = ["--source-type", "tiff_list", "--source-paths", *cfg["paths"]]
         # "Combine sub-frames", baked into the cfg by the loader. chunk_size
@@ -2475,6 +2479,12 @@ class HydraBatchPage(QtWidgets.QWidget):
             # scan point per file, each with its own sub-frame stack.
             return {"type": "hdf5_stack_glob", "paths": paths,
                     "dataset": self._loader.DATASET,
+                    "chunk_size": chunk, "combine_op": op}
+        if len(paths) == 1 and source_kind(paths[0]) == "ge":
+            return {"type": "ge", "path": paths[0],
+                    "chunk_size": chunk, "combine_op": op}
+        if all(source_kind(p) == "ge" for p in paths):
+            return {"type": "ge_stack_glob", "paths": paths,
                     "chunk_size": chunk, "combine_op": op}
         return {"type": "tiff_list", "paths": paths,
                 "chunk_size": chunk, "combine_op": op}
