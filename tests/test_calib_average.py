@@ -113,6 +113,9 @@ def test_distortion_average_is_the_mean_distortion_field():
     np.testing.assert_allclose(D(avg), 0.5 * (D(d1) + D(d2)), rtol=0, atol=1e-15)
     # The naive arithmetic phase mean (0°) would point the 2-fold term the wrong way.
     assert abs(abs(avg["phi2"]) - 180.0) < 1e-9
+    rows = {r[0]: r for r in average_calibrations(
+        [_geom(distortion=d1), _geom(distortion=d2)]).rows}
+    assert rows["phi2"][3] == pytest.approx(20.0)     # wrapped, not 340
 
 
 def test_reads_files_and_builds_a_saveable_result():
@@ -128,33 +131,68 @@ def test_reads_files_and_builds_a_saveable_result():
     assert float(pairs["Lsd"]) == pytest.approx(1_000_000.0)
 
 
-def test_tab_applies_the_average_as_the_current_result():
+@pytest.mark.parametrize("ext", [".json", ".txt"])
+def test_saved_average_loads_back(ext):
+    from midas_gui.calib_average import save_averaged
+    from midas_gui.helpers import geometry_fields_from_file
+    p0 = _write_json("a.json", Lsd=996_331.0, im_trans=[2],
+                     distortion={"iso_R2": 4e-4, "a2": 2e-4, "phi2": 10.0})
+    p1 = _write_json("b.json", Lsd=1_003_669.0, im_trans=[2],
+                     distortion={"iso_R2": 2e-4, "a2": 2e-4, "phi2": 30.0})
+    avg = average_calibration_files([p0, p1])
+    d = tempfile.mkdtemp(prefix="mg_calavg_"); _SCRATCH.append(d)
+    out = str(Path(d) / f"avg{ext}")
+    assert save_averaged(avg, out, calibrant="CeO2") == [out]
+    g = geometry_fields_from_file(out)
+    assert g["Lsd"] == pytest.approx(1_000_000.0)
+    assert g["im_trans"] == [2]
+    assert g["distortion"]["iso_R2"] == pytest.approx(3e-4)
+    assert g["distortion"]["phi2"] == pytest.approx(20.0)
+    if ext == ".json":
+        assert json.loads(Path(out).read_text())["averaged_from"] == [p0, p1]
+    else:
+        assert "# Averaged from:" in Path(out).read_text()
+
+
+def test_panel_shift_file_is_copied_beside_the_output():
+    from midas_gui.calib_average import save_averaged
+    from midas_gui.helpers import geometry_fields_from_file
+    d = Path(tempfile.mkdtemp(prefix="mg_calavg_")); _SCRATCH.append(str(d))
+    shifts = d / "orig_panelshifts.txt"
+    shifts.write_text("0 0.1 0.2\n")
+    layout = {"n_y": 2, "n_z": 1, "sy": 1024, "sz": 2048, "gap_y": [0], "gap_z": 0}
+    p0 = _write_json("a.json", im_trans=[], panel_layout=layout,
+                     panel_shifts_path=str(shifts))
+    p1 = _write_json("b.json", im_trans=[], panel_layout=layout,
+                     panel_shifts_path=str(shifts))
+    out = d / "out" / "avg.txt"; out.parent.mkdir()
+    written = save_averaged(average_calibration_files([p0, p1]), out)
+    copy = out.with_name("avg_panelshifts.txt")
+    assert written == [str(out), str(copy)] and copy.read_text() == shifts.read_text()
+    g = geometry_fields_from_file(str(out))
+    assert g["panel_shifts_path"] == str(copy)
+    assert g["panel_layout"]["n_y"] == 2
+
+
+def test_tools_menu_opens_the_tool_and_calibrate_tab_has_no_button():
     from PyQt5 import QtWidgets
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    from midas_gui.tab_calibrate import CalibrationTab
-    p0 = _write_json("a.json", Lsd=996_331.0, im_trans=[2],
-                     distortion={"iso_R2": 4e-4})
-    p1 = _write_json("b.json", Lsd=1_003_669.0, im_trans=[2],
-                     distortion={"iso_R2": 2e-4})
-    t = CalibrationTab()
-    t.apply_averaged_calibration(average_calibration_files([p0, p1]))
-    r = t.get_result()
-    assert r.Lsd == pytest.approx(1_000_000.0)
-    assert r.distortion["iso_R2"] == pytest.approx(3e-4)
-    assert t._save_json_btn.isEnabled() and t._save_ps_btn.isEnabled()
-    assert t._seed_lsd.value() == pytest.approx(1000.0)
-    assert t._flip_z.isChecked()          # ImTransOpt 2 = flip Z
-    # Saving and reloading the averaged .json keeps the geometry and provenance.
-    d = tempfile.mkdtemp(prefix="mg_calavg_"); _SCRATCH.append(d)
-    t._agent_mode = True                  # no message box
-    out = t._save_json_to(str(Path(d) / "avg.json"))
-    saved = json.loads(Path(out).read_text())
-    assert saved["averaged_from"] == [p0, p1]
-    from midas_gui.helpers import geometry_fields_from_file
-    assert geometry_fields_from_file(out)["Lsd"] == pytest.approx(1_000_000.0)
+    from midas_gui.app import MainWindow
+    from midas_gui.dialogs import AverageCalibrationsDialog
+    w = MainWindow()
+    tools = [a for a in w.menuBar().actions() if a.text() == "&Tools"][0].menu()
+    act = [a for a in tools.actions() if a.text() == "Average Calibrations…"][0]
+    act.trigger()
+    dlg = w._avg_calib_dlg
+    assert isinstance(dlg, AverageCalibrationsDialog) and dlg.isVisible()
+    assert not dlg.isModal()
+    act.trigger()
+    assert w._avg_calib_dlg is dlg            # reuses the open window
+    assert not hasattr(w._cal_tab, "_avg_calib_btn")
+    dlg.close(); w.close()
 
 
-def test_dialog_previews_and_enables_accept(monkeypatch):
+def test_dialog_previews_and_saves(monkeypatch):
     from PyQt5 import QtWidgets
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     from midas_gui.dialogs import AverageCalibrationsDialog
@@ -167,6 +205,14 @@ def test_dialog_previews_and_enables_accept(monkeypatch):
     dlg.add_paths([p1])
     assert dlg._ok.isEnabled() and dlg.result is not None
     assert dlg._table.rowCount() >= 6
+    d = tempfile.mkdtemp(prefix="mg_calavg_"); _SCRATCH.append(d)
+    out = str(Path(d) / "avg.json")
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: (out, "")))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information",
+                        staticmethod(lambda *a, **k: None))
+    dlg._ok.click()
+    assert json.loads(Path(out).read_text())["Lsd"] == pytest.approx(1_000_000.0)
     bad = _write_json("c.json", wavelength_A=0.2, im_trans=[2])
     dlg.add_paths([bad])
     assert not dlg._ok.isEnabled() and "Cannot average" in dlg._status.text()

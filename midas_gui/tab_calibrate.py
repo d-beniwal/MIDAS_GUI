@@ -43,7 +43,6 @@ from midas_gui.workers import (CalibrationWorker, IntegrationWorker,
                                ManualDspacingCalibWorker, ProjectionWorker)
 from midas_gui.dialogs import (_SaveParamstestDialog, DistortionRefineDialog,
                                 DistortionSeedDialog, RingSelectDialog,
-                                AverageCalibrationsDialog,
                                 PARAMETER_LIMIT_ROWS, limit_window, show_error)
 from midas_gui.calib_param_table import CalibrationParameterTable
 from midas_gui.hydra_widgets import HydraModeRibbon
@@ -366,28 +365,15 @@ class CalibrationTab(QtWidgets.QWidget):
             "Load geometry from a MIDAS paramstest (.txt), a calibration .json, "
             "or a pyFAI .poni — sets λ, pixel size, and the seed BC + Lsd.")
         self._load_calib_btn.clicked.connect(self._load_calib_file)
-        self._avg_calib_btn = QtWidgets.QPushButton("Average calibrations…")
-        self._avg_calib_btn.setToolTip(
-            "Average two or more calibration files of one detector setup, "
-            "such as a calibrant measured at 0° and at 180°. Lsd, beam centre, "
-            "ty, tz and distortion are averaged; λ, pixel size, detector size "
-            "and image transform must agree; tx comes from the first file. "
-            "The average becomes the current result, ready to save or send.")
-        self._avg_calib_btn.clicked.connect(self._average_calibrations)
         self._from_view_btn = QtWidgets.QPushButton("→ Get from Data Viewer")
         self._from_view_btn.setToolTip(
             "Pull λ, pixel size, Lsd and beam centre from the Data Viewer tab "
             "into the detector + seed fields here.")
         self._from_view_btn.clicked.connect(self.pullGeometry.emit)
         _lrow = QtWidgets.QHBoxLayout(); _lrow.setSpacing(4)
-        # Two rows: three buttons on one row are cut off at the panel's
-        # default width.
-        _lrow.addWidget(self._load_calib_btn); _lrow.addWidget(self._avg_calib_btn)
+        _lrow.addWidget(self._load_calib_btn); _lrow.addWidget(self._from_view_btn)
         _lrow.addStretch(1)
         det.body.addLayout(_lrow)
-        _lrow2 = QtWidgets.QHBoxLayout(); _lrow2.setSpacing(4)
-        _lrow2.addWidget(self._from_view_btn); _lrow2.addStretch(1)
-        det.body.addLayout(_lrow2)
         self._wl = _fspin(0.001, 10.0, 5, DEFAULT_WAVELENGTH, "Å")
         self._cal = _NoScrollComboBox(); self._cal.addItems(calibrant_combo_items()); self._cal.setMaximumWidth(75)
         # A Form().row() stretches every field column equally, which spreads
@@ -2446,73 +2432,6 @@ class CalibrationTab(QtWidgets.QWidget):
                 f"Note: ImTransOpt in file ({im_trans}) repeats or contains a code "
                 "the Transforms checkboxes can't express; each code was ticked at "
                 "most once, so the composition may not exactly match the file's.")
-
-    def _average_calibrations(self):
-        """Open the Average calibrations dialog and apply its result."""
-        from midas_gui.constants import DEFAULT_CALIB_FILE
-        start = str(Path(DEFAULT_CALIB_FILE).parent) if Path(DEFAULT_CALIB_FILE).exists() else ""
-        dlg = AverageCalibrationsDialog(self, start_dir=start)
-        if dlg.exec_() != QtWidgets.QDialog.Accepted or dlg.result is None:
-            return
-        self.apply_averaged_calibration(dlg.result)
-
-    def apply_averaged_calibration(self, avg) -> None:
-        """Make an ``calib_average.AveragedCalibration`` the current result.
-
-        The averaged geometry is shown in the results grid, drawn as rings,
-        and integrated if an image is loaded, just like a restored fit. Save
-        .json, Save paramstest.txt and Send to Data Viewer then act on it.
-        It also seeds the detector fields, so a new fit can start from it.
-        """
-        from midas_gui.calib_average import result_namespace
-        name = self._cal.currentText()
-        d_list = self._manual_d_list() if is_dspacing_calibrant(name) else None
-        result = result_namespace(avg, calibrant=name, d_list=d_list)
-        if not avg.fields.get("im_trans_in_file", True):
-            # No file said which frame it was fitted in; use the frame the
-            # user has set, exactly as Load calibration file does.
-            result.im_trans = im_trans_codes_from_checkboxes(
-                self._flip_y, self._flip_z, self._transp)
-        else:
-            set_im_trans_codes(self._flip_y, self._flip_z, self._transp, result.im_trans)
-        self._wl.setValue(result.wavelength_A)
-        self._pxY.setValue(result.pxY)
-        if abs(result.pxZ - result.pxY) > 1e-9:
-            self._pxZ_check.setChecked(True); self._pxZ_spin.setValue(result.pxZ)
-        else:
-            self._pxZ_check.setChecked(False)
-        self._enable_seed(BC=True, Lsd=True, tx=True, ty=True, tz=True)
-        self._seed_bcy.setValue(result.BC_y)
-        self._seed_bcz.setValue(result.BC_z)
-        self._seed_lsd.setValue(result.Lsd / 1000.0)
-        self._seed_tx.setValue(result.tx)
-        self._seed_ty.setValue(result.ty)
-        self._seed_tz.setValue(result.tz)
-        self._param_table.sync_status()
-        # Display-only: the averaged result has no fit behind it, so drop any
-        # per-fit annotations left over from the last run.
-        self._last_fit_sigma = None
-        self._last_at_limit = set()
-        self._r_diag.setText(f"Averaged from {len(avg.sources)} calibration files "
-                             "(no fit, so no strain or timing).")
-        self._display_stored_result(result)
-        n = len(avg.sources)
-        self._seed_note.setText(
-            f"Average of {n} calibrations: Lsd={result.Lsd/1000:.3f} mm, "
-            f"BC=({result.BC_y:.3f}, {result.BC_z:.3f}), "
-            f"ty={result.ty:.4f}°, tz={result.tz:.4f}°.")
-        self._log.append(f"Averaged {n} calibrations:")
-        for src in avg.sources:
-            self._log.append(f"    {src}")
-        for name_, vals, mean, spread, policy in avg.rows:
-            if name_ in ("Lsd", "BC_y", "BC_z", "tx", "ty", "tz"):
-                self._log.append(f"    {name_:5s} = {mean:.6g}   spread {spread:.4g}   ({policy})")
-        self._log.append(avg.regime)
-        for w in avg.warnings:
-            self._log.append(f"Note: {w}")
-        self._log.append("The averaged geometry is now the current result. "
-                         "Save it with Save .json or Save paramstest.txt.")
-        self.calibrationDone.emit(result)
 
     def apply_geometry(self, g: dict):
         """Set λ / pixel size / seed BC + Lsd from a geometry dict (Data Viewer)."""

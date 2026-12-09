@@ -1917,21 +1917,25 @@ class _SampleDropList(QtWidgets.QListWidget):
 
 
 class AverageCalibrationsDialog(QtWidgets.QDialog):
-    """Pick two or more calibration files and preview their average.
+    """Tools ▸ Average Calibrations…: average calibration files and save the result.
 
     The usual input is a calibrant measured at ω = 0° and ω = 180°. The table
     shows each file's values, the averaged value and the spread for every
     parameter, with the rule applied to it (``calib_average.PARAM_POLICY``).
-    "Use averaged calibration" is enabled only while the current files can be
-    averaged. :attr:`result` then holds the
-    ``calib_average.AveragedCalibration``.
+    "Save averaged…" writes a calibration ``.json`` or a paramstest ``.txt``
+    and is enabled only while the current files can be averaged.
+    :attr:`result` holds the current ``calib_average.AveragedCalibration``.
+
+    It works on files only, so it opens as its own non-modal window and does
+    not touch the Calibrate tab.
     """
 
     def __init__(self, parent=None, start_dir: str = ""):
         super().__init__(parent)
         from midas_gui.calib_average import PARAM_POLICY
-        self.setWindowTitle("Average calibrations")
+        self.setWindowTitle("Average Calibrations")
         self.setMinimumSize(760, 560)
+        self.setWindowFlags(self.windowFlags() | QtCore.Qt.WindowMinMaxButtonsHint)
         self._start_dir = start_dir
         self.result = None
         lay = QtWidgets.QVBoxLayout(self)
@@ -1979,13 +1983,60 @@ class AverageCalibrationsDialog(QtWidgets.QDialog):
         self._status.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         lay.addWidget(self._status)
 
-        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Cancel)
-        self._ok = bb.addButton("Use averaged calibration",
-                                QtWidgets.QDialogButtonBox.AcceptRole)
-        bb.accepted.connect(self.accept)
-        bb.rejected.connect(self.reject)
-        lay.addWidget(bb)
+        brow = QtWidgets.QHBoxLayout()
+        from midas_gui.constants import calibrant_combo_items
+        brow.addWidget(QtWidgets.QLabel("Calibrant:"))
+        self._cal = QtWidgets.QComboBox()
+        self._cal.addItems([c for c in calibrant_combo_items()
+                            if c != "Custom d-spacings…"])
+        self._cal.setToolTip(
+            "Written into a saved paramstest (SpaceGroup/LatticeConstant, or "
+            "the d-spacings for a non-crystalline calibrant). It does not "
+            "change the averaged geometry.")
+        brow.addWidget(self._cal)
+        brow.addStretch(1)
+        self._ok = QtWidgets.QPushButton("Save averaged…")
+        self._ok.setToolTip("Save the averaged geometry as a calibration .json "
+                            "or a MIDAS paramstest .txt.")
+        self._ok.clicked.connect(self._save)
+        close_b = QtWidgets.QPushButton("Close")
+        close_b.clicked.connect(self.close)
+        brow.addWidget(self._ok); brow.addWidget(close_b)
+        lay.addLayout(brow)
         self._recompute()
+
+    def default_save_path(self) -> str:
+        paths = self.paths()
+        if not paths:
+            return "averaged_calibration.json"
+        first = Path(paths[0])
+        stem = first.name.split(".")[0]
+        return str(first.with_name(f"{stem}_averaged.json"))
+
+    def save_to(self, path: str) -> list:
+        """Write the current average to ``path`` (format from the extension)."""
+        from midas_gui.calib_average import save_averaged
+        if self.result is None:
+            raise ValueError("Nothing to save: add at least two compatible files.")
+        return save_averaged(self.result, path, calibrant=self._cal.currentText())
+
+    def _save(self):
+        if self.result is None:
+            return
+        path, filt = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save averaged calibration", self.default_save_path(),
+            "Calibration JSON (*.json);;MIDAS paramstest (*.txt)")
+        if not path:
+            return
+        if not Path(path).suffix:
+            path += ".txt" if "paramstest" in (filt or "") else ".json"
+        try:
+            written = self.save_to(path)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, "Save failed", str(e))
+            return
+        QtWidgets.QMessageBox.information(
+            self, "Saved", "Averaged calibration saved:\n" + "\n".join(written))
 
     def paths(self) -> list:
         return [self._files.item(i).data(QtCore.Qt.UserRole)

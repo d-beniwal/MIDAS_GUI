@@ -1466,6 +1466,26 @@ class MainWindow(QtWidgets.QMainWindow):
         act.triggered.connect(self._open_auto_attenuation)
         act_apexa = m.addAction("APEXA (CLI)…")
         act_apexa.triggered.connect(self._open_apexa_chat)
+        act_avg = m.addAction("Average Calibrations…")
+        act_avg.setToolTip("Average calibration files (e.g. CeO2 at 0° and 180°) "
+                           "and save the averaged geometry.")
+        act_avg.triggered.connect(self._open_average_calibrations)
+
+    def _open_average_calibrations(self):
+        """Open the Average Calibrations tool as a non-modal window. It works
+        on calibration files only and never changes the Calibrate tab. A second
+        click raises the window that is already open."""
+        from midas_gui.dialogs import AverageCalibrationsDialog
+        dlg = getattr(self, "_avg_calib_dlg", None)
+        if dlg is None:
+            from midas_gui.constants import DEFAULT_CALIB_FILE
+            start = (str(Path(DEFAULT_CALIB_FILE).parent)
+                     if Path(DEFAULT_CALIB_FILE).exists() else "")
+            dlg = AverageCalibrationsDialog(self, start_dir=start)
+            dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+            dlg.destroyed.connect(lambda *_: setattr(self, "_avg_calib_dlg", None))
+            self._avg_calib_dlg = dlg
+        dlg.show(); dlg.raise_(); dlg.activateWindow()
 
     def _write_auto_attenuation_snapshot(self, path):
         """Gather the Data Viewer's current buffer/loaded-data/dark/mask/

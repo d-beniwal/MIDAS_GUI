@@ -239,7 +239,12 @@ def average_calibrations(geoms: list, labels: Optional[list] = None) -> Averaged
             continue
         mean_v = float(out["distortion"].get(k, 0.0))
         policy = "averaged" if k in ISO_DISTORTION else "phasor mean"
-        rows.append((k, vals, mean_v, max(vals) - min(vals), policy))
+        if k.startswith("phi"):
+            # Phases wrap: 170° and -170° are 20° apart, not 340°.
+            spread = max(abs((a - b + 180.0) % 360.0 - 180.0) for a in vals for b in vals)
+        else:
+            spread = max(vals) - min(vals)
+        rows.append((k, vals, mean_v, spread, policy))
     for k, label in (("wavelength_A", "λ (Å)"), ("pxY", "pxY (µm)")):
         rows.append((label, [float(g[k]) for g in geoms], float(geoms[0][k]), 0.0,
                      "must agree"))
@@ -281,7 +286,7 @@ def average_calibration_files(paths: list) -> AveragedCalibration:
 
 def result_namespace(avg: AveragedCalibration, *, calibrant: str = "CeO2",
                      d_list: Optional[list] = None):
-    """A calibration-result object the Calibrate tab can show, draw and save.
+    """A calibration-result object that the shared savers and spec builders accept.
 
     It has the same attributes as ``helpers.result_ns_from_geometry_file``.
     It also carries ``averaged_from`` and ``averaging_policy``, which a saved
@@ -306,3 +311,63 @@ def result_namespace(avg: AveragedCalibration, *, calibrant: str = "CeO2",
     if d_list:
         ns._d_list = list(d_list)
     return ns
+
+
+def save_averaged(avg: AveragedCalibration, path, *, calibrant: str = "CeO2") -> list:
+    """Write the averaged geometry to ``path`` and return every file written.
+
+    The format follows the extension: ``.json`` writes a calibration JSON
+    (the same keys the Calibrate tab's Save .json writes, plus
+    ``averaged_from`` and ``averaging_policy``). Anything else writes a
+    standalone MIDAS paramstest. Both formats load back through
+    ``helpers.geometry_fields_from_file``.
+
+    If the inputs used a panel-shift file, it is copied next to the output as
+    ``<stem>_panelshifts.txt`` and the output points to the copy, so the saved
+    file still works if the originals move.
+    """
+    import json
+    import shutil
+    from midas_gui.constants import MATERIALS, is_dspacing_calibrant
+    out = Path(path)
+    d_list = None
+    if is_dspacing_calibrant(calibrant):
+        d_list = sorted(MATERIALS.get(calibrant, {}).get("d_list", []), reverse=True)
+    ns = result_namespace(avg, calibrant=calibrant, d_list=d_list)
+    written = []
+
+    ps_src = ns.panel_shifts_path
+    if ps_src and Path(ps_src).is_file():
+        ps_dst = out.with_name(out.stem + "_panelshifts.txt")
+        if Path(ps_src).resolve() != ps_dst.resolve():
+            shutil.copyfile(ps_src, ps_dst)
+        ns.panel_shifts_path = str(ps_dst)
+        written.append(str(ps_dst))
+
+    if out.suffix.lower() == ".json":
+        d = {k: v for k, v in vars(ns).items() if not k.startswith("_")}
+        d["calibrant"] = calibrant
+        out.write_text(json.dumps(d, indent=2, default=str))
+    else:
+        from midas_gui.helpers import write_standalone_paramstest
+        extra = {}
+        pl = ns.panel_layout
+        if pl:
+            def _gaps(g, n):
+                vals = g if isinstance(g, (list, tuple)) else [int(g or 0)] * max(int(n) - 1, 0)
+                return " ".join(str(int(v)) for v in vals)
+            extra.update({
+                "NPanelsY": int(pl["n_y"]), "NPanelsZ": int(pl["n_z"]),
+                "PanelSizeY": int(pl["sy"]), "PanelSizeZ": int(pl["sz"]),
+                "PanelGapsY": _gaps(pl.get("gap_y", 0), pl["n_y"]),
+                "PanelGapsZ": _gaps(pl.get("gap_z", 0), pl["n_z"]),
+            })
+        if ns.panel_shifts_path:
+            extra["PanelShiftsFile"] = ns.panel_shifts_path
+        write_standalone_paramstest(ns, out, extra=extra)
+        with open(out, "a") as fh:
+            fh.write("# Averaged from:\n")
+            for src in avg.sources:
+                fh.write(f"#   {src}\n")
+    written.insert(0, str(out))
+    return written
