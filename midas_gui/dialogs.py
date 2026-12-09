@@ -1914,3 +1914,169 @@ class _SampleDropList(QtWidgets.QListWidget):
             return
         event.acceptProposedAction()
         self.pathsDropped.emit(paths)
+
+
+class AverageCalibrationsDialog(QtWidgets.QDialog):
+    """Pick two or more calibration files and preview their average.
+
+    The usual input is a calibrant measured at ω = 0° and ω = 180°. The table
+    shows each file's values, the averaged value and the spread for every
+    parameter, with the rule applied to it (``calib_average.PARAM_POLICY``).
+    "Use averaged calibration" is enabled only while the current files can be
+    averaged. :attr:`result` then holds the
+    ``calib_average.AveragedCalibration``.
+    """
+
+    def __init__(self, parent=None, start_dir: str = ""):
+        super().__init__(parent)
+        from midas_gui.calib_average import PARAM_POLICY
+        self.setWindowTitle("Average calibrations")
+        self.setMinimumSize(760, 560)
+        self._start_dir = start_dir
+        self.result = None
+        lay = QtWidgets.QVBoxLayout(self)
+        info = QtWidgets.QLabel(
+            "Average repeat calibrations of one detector setup, such as a "
+            "calibrant measured at 0° and at 180°. If the calibrant sits off the "
+            "rotation axis, the two fitted distances bracket the true one, and "
+            "the mean is the rotation-axis-to-detector distance. Use equal "
+            "numbers of 0° and 180° files: every file has equal weight.\n"
+            f"Averaged: {PARAM_POLICY['averaged']}. "
+            f"Distortion: {PARAM_POLICY['distortion']}.\n"
+            f"Must agree: {PARAM_POLICY['must_agree']}. "
+            f"Taken from the first file: {PARAM_POLICY['from_first_file']}. "
+            f"Dropped: {PARAM_POLICY['dropped']}.")
+        info.setWordWrap(True)
+        info.setStyleSheet(f"color:{S.SUBTLE};font-size:11px;padding-bottom:4px;")
+        lay.addWidget(info)
+
+        frow = QtWidgets.QHBoxLayout()
+        self._files = QtWidgets.QListWidget()
+        self._files.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self._files.setMaximumHeight(80)
+        frow.addWidget(self._files, 1)
+        bcol = QtWidgets.QVBoxLayout()
+        add_b = QtWidgets.QPushButton("Add files…")
+        rm_b = QtWidgets.QPushButton("Remove")
+        clr_b = QtWidgets.QPushButton("Clear")
+        add_b.clicked.connect(self._add_files)
+        rm_b.clicked.connect(self._remove_selected)
+        clr_b.clicked.connect(lambda: (self._files.clear(), self._recompute()))
+        for b in (add_b, rm_b, clr_b):
+            bcol.addWidget(b)
+        bcol.addStretch(1)
+        frow.addLayout(bcol)
+        lay.addLayout(frow)
+
+        self._table = QtWidgets.QTableWidget(0, 0)
+        self._table.verticalHeader().setVisible(False)
+        self._table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self._table.horizontalHeader().setStretchLastSection(True)
+        lay.addWidget(self._table, 1)
+
+        self._status = QtWidgets.QLabel()
+        self._status.setWordWrap(True)
+        self._status.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        lay.addWidget(self._status)
+
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Cancel)
+        self._ok = bb.addButton("Use averaged calibration",
+                                QtWidgets.QDialogButtonBox.AcceptRole)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self._recompute()
+
+    def paths(self) -> list:
+        return [self._files.item(i).data(QtCore.Qt.UserRole)
+                for i in range(self._files.count())]
+
+    def add_paths(self, paths) -> None:
+        have = set(self.paths())
+        for p in paths:
+            if p and p not in have:
+                it = QtWidgets.QListWidgetItem(Path(p).name)
+                it.setData(QtCore.Qt.UserRole, str(p))
+                it.setToolTip(str(p))
+                self._files.addItem(it)
+                have.add(p)
+        self._recompute()
+
+    def _add_files(self):
+        start = self._start_dir
+        if self.paths():
+            start = str(Path(self.paths()[-1]).parent)
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Add calibration files", start,
+            "Calibration (*.json *.txt *.poni);;All files (*)")
+        self.add_paths(paths)
+
+    def _remove_selected(self):
+        for it in self._files.selectedItems():
+            self._files.takeItem(self._files.row(it))
+        self._recompute()
+
+    @staticmethod
+    def _fmt(v: float, name: str = "") -> str:
+        """Fixed decimals per kind of parameter, so a column lines up."""
+        if name.startswith("Lsd"):
+            return f"{v:.4f}"
+        if name.startswith("BC"):
+            return f"{v:.4f}"
+        if name.startswith(("tx", "ty", "tz", "phi")):
+            return f"{v:.5f}"
+        if name.startswith("λ"):
+            return f"{v:.7f}"
+        if name.startswith("px"):
+            return f"{v:.3f}"
+        return "0" if v == 0.0 else f"{v:.4e}"
+
+    def _recompute(self):
+        from midas_gui.calib_average import (CalibrationAverageError,
+                                             average_calibration_files)
+        paths = self.paths()
+        self.result = None
+        self._ok.setEnabled(False)
+        self._table.clear()
+        self._table.setRowCount(0); self._table.setColumnCount(0)
+        if len(paths) < 2:
+            self._status.setText("Add at least two calibration files "
+                                 "(paramstest .txt, calibration .json or .poni).")
+            self._status.setStyleSheet(f"color:{S.MUTED};")
+            return
+        try:
+            avg = average_calibration_files(paths)
+        except CalibrationAverageError as e:
+            self._status.setText(f"Cannot average: {e}")
+            self._status.setStyleSheet("color:#c0392b;")
+            return
+        names = [Path(p).name for p in paths]
+        cols = ["Parameter"] + names + ["Average", "Spread (max − min)", "Rule"]
+        self._table.setColumnCount(len(cols))
+        self._table.setHorizontalHeaderLabels(cols)
+        self._table.setRowCount(len(avg.rows))
+        for i, (name, vals, mean, spread, policy) in enumerate(avg.rows):
+            disp = name
+            scale = 1.0
+            if name == "Lsd":
+                disp, scale = "Lsd (mm)", 1e-3
+            elif name in ("BC_y", "BC_z"):
+                disp = f"{name} (px)"
+            elif name in ("tx", "ty", "tz") or name.startswith("phi"):
+                disp = f"{name} (°)"
+            cells = ([disp] + [self._fmt(v * scale, disp) for v in vals]
+                     + [self._fmt(mean * scale, disp), self._fmt(spread * scale, disp),
+                        policy])
+            for j, txt in enumerate(cells):
+                it = QtWidgets.QTableWidgetItem(txt)
+                if j == len(names) + 1:
+                    f = it.font(); f.setBold(True); it.setFont(f)
+                self._table.setItem(i, j, it)
+        self._table.resizeColumnsToContents()
+        msg = avg.regime
+        if avg.warnings:
+            msg += "\n" + "\n".join(f"• {w}" for w in avg.warnings)
+        self._status.setText(msg)
+        self._status.setStyleSheet("")
+        self.result = avg
+        self._ok.setEnabled(True)
