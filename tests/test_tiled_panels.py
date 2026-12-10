@@ -390,3 +390,155 @@ def test_synthetic_tiled_fit_survives_the_integrator_handoff(tiled_fit):
     ok &= pidx.numpy().reshape(nz, ny) != _NO_RING_MODULE
     err = np.abs(R_int - R_true)[ok]
     assert float(np.percentile(err, 99)) < 0.12, float(err.max())
+
+
+def test_panel_group_tooltips_are_per_field():
+    """Each grid field says what it is; the general multi-panel explanation
+    shows only over the group's checkbox title, not inside the box."""
+    from PyQt5 import QtCore, QtGui, QtWidgets
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from midas_gui.tab_calibrate import CalibrationTab
+    tab = CalibrationTab()
+    tab.show()
+    g = tab._panel_grp
+    g.setChecked(True)
+    app.processEvents()
+
+    tips = {w.toolTip() for w in (tab._pn_y, tab._pn_z, tab._ps_y,
+                                  tab._ps_z, tab._pg_y, tab._pg_z)}
+    assert len(tips) == 6 and all(tips)
+    assert "Tiled detector" not in "".join(tips)
+    assert g.toolTip() == ""
+
+    def help_at(pos):
+        ev = QtGui.QHelpEvent(QtCore.QEvent.ToolTip, pos, g.mapToGlobal(pos))
+        QtWidgets.QApplication.sendEvent(g, ev)
+        return ev.isAccepted()
+
+    assert help_at(tab._panel_grp_tip.title_rect().center())
+    assert not help_at(QtCore.QPoint(g.width() - 3, g.height() - 3))
+    QtWidgets.QToolTip.hideText()
+    tab.close()
+
+
+# ── FixPanelID (reference module) ───────────────────────────────────────────
+
+def test_relabelled_layout_holds_the_chosen_module_exactly():
+    """single.autocalibrate always holds id 0, so a reference module k is
+    fitted on a layout with ids 0 and k swapped. The forward model on that
+    layout, with id 0 held, must equal the real layout with module k's shift
+    at zero, for every pixel (rotation included)."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("midas_calibrate_v2")
+    from midas_calibrate_v2.forward.panels import apply_panel_shifts, panel_idx_for_points
+    lay = calib._build_panel_layout(_LAYOUT)
+    k = 7
+    fit_lay = calib.layout_with_reference(lay, k)
+    rng = np.random.default_rng(1)
+    shifts = torch.as_tensor(rng.normal(0, 0.4, (12, 2)))
+    theta = torch.as_tensor(rng.normal(0, 0.05, 12))
+    ny, nz = calib.panel_layout_extent(_LAYOUT)
+    Y = torch.as_tensor(rng.uniform(0, ny - 1, 4000))
+    Z = torch.as_tensor(rng.uniform(0, nz - 1, 4000))
+
+    # Fit side: relabelled layout, values in fit order, id 0 held.
+    fit_vals = calib.relabel_panel_unpacked(
+        {"panel_delta_yz": shifts, "panel_delta_theta": theta}, k)
+    y1, z1 = apply_panel_shifts(Y, Z, panel_idx_for_points(fit_lay, Y, Z), fit_lay,
+                                fit_vals["panel_delta_yz"],
+                                fit_vals["panel_delta_theta"], fix_panel_id=0)
+    # Physical side: real layout, module k held.
+    y2, z2 = apply_panel_shifts(Y, Z, panel_idx_for_points(lay, Y, Z), lay,
+                                shifts, theta, fix_panel_id=k)
+    assert torch.allclose(y1, y2, atol=1e-12) and torch.allclose(z1, z2, atol=1e-12)
+    # And the swap is its own inverse.
+    back = calib.relabel_panel_unpacked(fit_vals, k)
+    assert torch.equal(back["panel_delta_yz"], shifts)
+    assert calib.layout_with_reference(lay, 0) is lay
+
+
+def test_fixed_panel_id_must_exist():
+    with pytest.raises(RuntimeError, match="does not exist"):
+        calib.check_fix_panel_id(12, 12)
+    assert calib.check_fix_panel_id(11, 12) == 11
+
+
+def test_module_rects_follow_the_backend_ids():
+    pytest.importorskip("midas_calibrate_v2")
+    lay = calib._build_panel_layout(_LAYOUT)
+    mask = lay.panel_index_mask.numpy()          # [Y, Z]
+    for k, y0, z0, sy, sz in calib.panel_module_rects(_LAYOUT):
+        assert (mask[y0:y0 + sy, z0:z0 + sz] == k).all()
+
+
+def _integrator_R_error(res, torch):
+    from midas_gui.helpers import _build_spec
+    from midas_integrate_v2.forward.pixels import eval_pixel_REta
+    from midas_calibrate_v2.forward.panels import panel_idx_for_points
+    R_int = eval_pixel_REta(_build_spec(res, r_bin=1.0, eta_bin=5.0))[0].numpy()
+    ny, nz = calib.panel_layout_extent(_LAYOUT)
+    Z, Y = np.meshgrid(np.arange(nz), np.arange(ny), indexing="ij")
+    R_true = _forward_R_eta(Y.ravel(), Z.ravel(), _TRUE_SHIFTS, torch)[0].reshape(nz, ny)
+    ok = ~calib.panel_gap_mask(_LAYOUT, (nz, ny))
+    pidx = panel_idx_for_points(calib._build_panel_layout(_LAYOUT),
+                                torch.as_tensor(Y.ravel(), dtype=torch.float64),
+                                torch.as_tensor(Z.ravel(), dtype=torch.float64))
+    ok &= pidx.numpy().reshape(nz, ny) != _NO_RING_MODULE
+    return np.abs(R_int - R_true)[ok]
+
+
+def test_synthetic_tiled_fit_with_another_reference_module(tmp_path):
+    """Fixed panel 3: module 3 exported at exactly zero, the summary and the
+    paramstest name it, and the calibration puts every pixel where the truth
+    does (the reference only re-gauges BC and the shifts)."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("midas_calibrate_v2")
+    from midas_gui.helpers import geometry_file_keys
+    img = _render(torch)
+    cfg = dict(wavelength=_WL, pxY=_PX, pxZ=None, calibrant="CeO2",
+               refine={"Lsd": True, "BC": True, "ty": True, "tz": True,
+                       "Distortion": False},
+               n_iter=3, lm_max_iter=200, device="cpu",
+               build_residual_corr=False, scratch_dir=str(tmp_path),
+               save_stem="fix3", im_trans=[], panel_layout=dict(_LAYOUT),
+               panel_shift_px=2.0, panel_rot_deg=0.0, panel_rounds=1,
+               panel_fix_id=3)
+    raw = calib.run_pipeline("tiled_panels", img, None, cfg)
+    ny, nz = calib.panel_layout_extent(_LAYOUT)
+    res = calib.normalize_result(raw, "tiled_panels", NY=ny, NZ=nz, pxY=_PX,
+                                 pxZ=None, wavelength=_WL,
+                                 panel_layout=cfg["panel_layout"],
+                                 scratch=str(tmp_path), stem="fix3",
+                                 fix_panel_id=3)
+    got = np.asarray(res._panel_unpacked["panel_delta_yz"])
+    assert got[3].tolist() == [0.0, 0.0]
+    assert np.abs(got[0]).max() > 0.05          # module 0 is free now
+    assert res.fix_panel_id == 3
+    assert "module 3 is the reference" in res._tiled_summary
+    assert geometry_file_keys(res)["FixPanelID"] == 3
+    rows = np.loadtxt(res.panel_shifts_path)
+    assert rows[3, 1:3].tolist() == [0.0, 0.0]
+    err = _integrator_R_error(res, torch)
+    assert float(np.percentile(err, 99)) < 0.12, float(err.max())
+
+
+def test_panel_fix_spin_and_overlay():
+    from PyQt5 import QtWidgets
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from midas_gui.tab_calibrate import CalibrationTab
+    tab = CalibrationTab()
+    tab._panel_grp.setChecked(True)
+    tab._apply_panel_preset("Pilatus 2M")
+    assert tab._panel_fix.maximum() == 3 * 8 - 1
+    tab._pn_z.setValue(2)
+    assert tab._panel_fix.maximum() == 5
+    tab._image = np.zeros((1679, 1475), dtype=np.float32)
+    tab._show_calib_image(autorange=True)
+    tab._panel_id_check.setChecked(True)
+    app.processEvents()
+    # Two boundary polylines (others + fixed module) and one id per module.
+    texts = [it for it in tab._panel_id_items if hasattr(it, "textItem")]
+    assert len(texts) == 6
+    assert sorted(int(t.textItem.toPlainText()) for t in texts) == list(range(6))
+    tab._panel_id_check.setChecked(False)
+    assert tab._panel_id_items == []

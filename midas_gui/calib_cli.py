@@ -165,7 +165,8 @@ def main(argv=None) -> int:
         result = calib.normalize_result(
             raw, mode, NY=NY, NZ=NZ, pxY=cfg["pxY"], pxZ=cfg.get("pxZ"),
             wavelength=cfg["wavelength"], panel_layout=cfg.get("panel_layout"),
-            scratch=cfg.get("scratch_dir"), stem=cfg.get("save_stem", ""))
+            scratch=cfg.get("scratch_dir"), stem=cfg.get("save_stem", ""),
+            fix_panel_id=int(cfg.get("panel_fix_id", 0) or 0))
         result._calibrant_name = cfg["calibrant"]
 
         # A torch tensor has to leave this process CPU-resident and detached

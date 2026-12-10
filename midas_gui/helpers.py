@@ -3171,6 +3171,10 @@ def geometry_file_keys(result, *, sidecars: Optional[dict] = None) -> dict:
             "PanelSizeY": int(pl["sy"]), "PanelSizeZ": int(pl["sz"]),
             "PanelGapsY": _gap_list_str(pl.get("gap_y", 0), n_y),
             "PanelGapsZ": _gap_list_str(pl.get("gap_z", 0), n_z),
+            # The module the fit held at zero shift. Integrators apply the
+            # shifts file as stored and ignore it; MIDAS's calibration readers
+            # (midas_calibrate, the C calibrant) take it as their reference.
+            "FixPanelID": int(getattr(result, "fix_panel_id", 0) or 0),
         })
     src = sidecars if sidecars is not None else {
         k: getattr(result, k, None)
@@ -3225,7 +3229,7 @@ def write_standalone_paramstest(result, path, *, extra=None, copy_sidecars=False
 #: Keys a template-based paramstest must take from the calibration, never
 #: from the template (see :func:`finish_template_paramstest`).
 _GEOMETRY_FILE_KEYS = ("NPanelsY", "NPanelsZ", "PanelSizeY", "PanelSizeZ",
-                       "PanelGapsY", "PanelGapsZ", "PanelShiftsFile",
+                       "PanelGapsY", "PanelGapsZ", "FixPanelID", "PanelShiftsFile",
                        "ResidualCorrectionMap")
 
 

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 
 from midas_gui.panel_toggle import install_panel_toggles
@@ -53,6 +53,40 @@ from midas_gui.hydra_calib_page import HydraCalibrationPage
 from midas_gui import project
 from midas_gui import settings
 from midas_gui import style as S
+
+
+class _TitleOnlyToolTip(QtCore.QObject):
+    """Show ``text`` as a checkable group box's tooltip only while the mouse is
+    over its title/checkbox, not anywhere inside the box (a plain group-box
+    tooltip is inherited by every child without one of its own)."""
+
+    def __init__(self, box: QtWidgets.QGroupBox, text: str):
+        super().__init__(box)
+        self._box, self.text = box, text
+        box.setToolTip("")
+        box.installEventFilter(self)
+
+    def title_rect(self) -> QtCore.QRect:
+        opt = QtWidgets.QStyleOptionGroupBox()
+        self._box.initStyleOption(opt)
+        st = self._box.style()
+        r = st.subControlRect(QtWidgets.QStyle.CC_GroupBox, opt,
+                              QtWidgets.QStyle.SC_GroupBoxLabel, self._box)
+        if self._box.isCheckable():
+            r = r.united(st.subControlRect(QtWidgets.QStyle.CC_GroupBox, opt,
+                                           QtWidgets.QStyle.SC_GroupBoxCheckBox,
+                                           self._box))
+        return r
+
+    def eventFilter(self, obj, ev):
+        if obj is self._box and ev.type() == QtCore.QEvent.ToolTip:
+            if self.title_rect().contains(ev.pos()):
+                QtWidgets.QToolTip.showText(ev.globalPos(), self.text, self._box)
+            else:
+                QtWidgets.QToolTip.hideText()
+                ev.ignore()
+            return True
+        return False
 
 
 class CalibrationTab(QtWidgets.QWidget):
@@ -783,6 +817,24 @@ class CalibrationTab(QtWidgets.QWidget):
         # Residual map is all that is left down here: the distortion refine
         # row moved up into the table's own Distortion row.
         rfl_bottom.addWidget(self._build_rc, 0, 0)
+        # Azimuthal bin of the cake the fit measures rings on (EtaBinSize).
+        # Not the "η:" box above the Radial Profile, which only re-bins the
+        # displayed cake after a fit.
+        self._fit_eta_bin = _fspin(0.5, 90.0, 1, 5.0, "°", step=0.5)
+        self._fit_eta_bin.setFixedWidth(70)
+        self._fit_eta_bin.setToolTip(
+            "η bin of the fit (MIDAS EtaBinSize): the azimuthal width of the "
+            "(η, R) cake cells the calibration measures ring positions on. The "
+            "cake always spans −180° to +180°; each bin gives at most one "
+            "fitted point per ring.\n\nSmaller bins give more points (MIDAS's "
+            "reference parameters use 1°) but fewer pixels per bin, so noisier "
+            "ones. 5° is the backend default.\n\nNot used by First-time "
+            "(fixed 5°) or Frozen-point (picks points without a cake). The "
+            "η box above the Radial Profile only changes the displayed cake.")
+        _eta_lab = S.LabelRight("η bin (fit):")
+        _eta_lab.setToolTip(self._fit_eta_bin.toolTip())
+        rfl_bottom.addWidget(_eta_lab, 0, 2)
+        rfl_bottom.addWidget(self._fit_eta_bin, 0, 3)
         rfl_bottom.setColumnStretch(1, 1)
         self._refine_grid = self._param_table.grid
         self._refine_grid_bottom = rfl_bottom
@@ -839,14 +891,19 @@ class CalibrationTab(QtWidgets.QWidget):
         # ── Multi-panel ──
         grp_panel = QtWidgets.QGroupBox("Multi-panel detector")
         grp_panel.setCheckable(True); grp_panel.setChecked(False)
-        grp_panel.setToolTip(
+        # The general explanation belongs to the checkbox title only: a group
+        # box tooltip otherwise shows over every child that has none of its
+        # own (see _TitleOnlyToolTip).
+        self._panel_grp_tip = _TitleOnlyToolTip(
+            grp_panel,
             "Tiled detector (Pilatus, EIGER): the module grid, and per-module "
             "shifts refined on top of the global geometry. Runs the "
             "'Multi-panel (tiled detector)' pipeline (One-shot switches to it "
             "while this is ticked). Module gaps are masked automatically.")
         pv = QtWidgets.QVBoxLayout(grp_panel); pv.setContentsMargins(8, 6, 8, 6); pv.setSpacing(5)
         preset_row = QtWidgets.QHBoxLayout(); preset_row.setSpacing(6)
-        preset_row.addWidget(S.LabelRight("detector:"))
+        _det_lab = S.LabelRight("detector:")
+        preset_row.addWidget(_det_lab)
         self._panel_preset = _NoScrollComboBox()
         self._panel_preset.addItem("Custom")
         for _name in TILED_DETECTOR_PRESETS:
@@ -855,6 +912,7 @@ class CalibrationTab(QtWidgets.QWidget):
             "Known module grids. Picked automatically when a loaded frame's "
             "size and empty module gaps match one; editing a number below "
             "switches back to Custom.")
+        _det_lab.setToolTip(self._panel_preset.toolTip())
         preset_row.addWidget(self._panel_preset)
         preset_row.addStretch(1)
         pv.addLayout(preset_row)
@@ -877,21 +935,37 @@ class CalibrationTab(QtWidgets.QWidget):
         self._pg_z = _NoScrollSpinBox(); self._pg_z.setRange(0, 1_000_000); self._pg_z.setValue(17)
         for w in (self._pn_y, self._pn_z, self._ps_y, self._ps_z, self._pg_y, self._pg_z):
             w.setFixedWidth(64)   # ~50% narrower than the default rendered width
-        # Plain grid (not S.Form) with the stretch pushed onto a trailing
-        # empty column, so the Y column stays flush left and the Z column
-        # follows it with only the row's own spacing, instead of both field
-        # columns being stretched apart across the card.
+        self._pn_y.setToolTip("Number of modules along Y (across the frame's "
+                              "width, i.e. module columns).")
+        self._pn_z.setToolTip("Number of modules along Z (down the frame's "
+                              "height, i.e. module rows).")
+        self._ps_y.setToolTip("Width of one module along Y, in pixels "
+                              "(sensitive area only, gap not included).")
+        self._ps_z.setToolTip("Height of one module along Z, in pixels "
+                              "(sensitive area only, gap not included).")
+        self._pg_y.setToolTip("Dead gap between neighbouring modules along Y, "
+                              "in pixels. Masked automatically.")
+        self._pg_z.setToolTip("Dead gap between neighbouring modules along Z, "
+                              "in pixels. Masked automatically.")
+        # One row per quantity, Y field then Z field: a plain grid (not
+        # S.Form) with the stretch on a trailing empty column, so the fields
+        # stay flush left instead of being spread across the card.
         pf2 = QtWidgets.QGridLayout(); pf2.setHorizontalSpacing(6); pf2.setVerticalSpacing(5)
         pf2.setContentsMargins(0, 0, 0, 0)
-        for r, (lab_y, w_y, lab_z, w_z) in enumerate((
-                ("panels Y:", self._pn_y, "panels Z:", self._pn_z),
-                ("size Y:", self._ps_y, "size Z:", self._ps_z),
-                ("gap Y:", self._pg_y, "gap Z:", self._pg_z))):
-            pf2.addWidget(S.LabelRight(lab_y), r, 0)
-            pf2.addWidget(w_y, r, 1)
-            pf2.addWidget(S.LabelRight(lab_z), r, 2)
-            pf2.addWidget(w_z, r, 3)
-        pf2.setColumnStretch(4, 1)
+        for r, (lab, row_tip, w_y, w_z) in enumerate((
+                ("panels Nr.:", "Module grid: number of modules along Y and Z.",
+                 self._pn_y, self._pn_z),
+                ("panel size:", "Size of one module along Y and Z, in pixels.",
+                 self._ps_y, self._ps_z),
+                ("panel gap:", "Gap between modules along Y and Z, in pixels.",
+                 self._pg_y, self._pg_z))):
+            row_lab = S.LabelRight(lab); row_lab.setToolTip(row_tip)
+            pf2.addWidget(row_lab, r, 0)
+            for c, (axis, w) in enumerate((("Y", w_y), ("Z", w_z))):
+                ax = QtWidgets.QLabel(axis); ax.setToolTip(w.toolTip())
+                pf2.addWidget(ax, r, 1 + 2 * c)
+                pf2.addWidget(w, r, 2 + 2 * c)
+        pf2.setColumnStretch(5, 1)
         pv.addLayout(pf2)
         # Fit settings of the module stage (calib.run_tiled_panels).
         self._panel_shift = _fspin(0.1, 50.0, 1, TILED_DEFAULT_SHIFT_PX, " px", step=0.5)
@@ -910,20 +984,43 @@ class CalibrationTab(QtWidgets.QWidget):
             "with globals held], before a final stage that refines both "
             "together. The rounds are only its warm start: 1 and 3 gave the "
             "same answer on the 1-ID Pilatus 2M.")
+        # MIDAS FixPanelID: the module whose shift is held at zero. A common
+        # shift of every module is the same as moving the beam centre, so one
+        # module has to be pinned; the choice moves the beam centre and every
+        # shift by the same amount and leaves the geometry the same.
+        self._panel_fix = _NoScrollSpinBox(); self._panel_fix.setRange(0, 23)
+        self._panel_fix.setValue(0)
+        self._panel_fix.setToolTip(
+            "Fixed panel (MIDAS FixPanelID): the module held at zero shift, "
+            "as the reference the other modules' shifts are measured from. "
+            "Module id = iy × (panels Z) + iz, counted from the frame's origin "
+            "corner; tick 'panelID' above the image to see the numbers.\n\n"
+            "The geometry does not depend on it: picking another module moves "
+            "the beam centre and every shift by the same amount. Pick a module "
+            "the rings cover well (not one under the beam stop). Written to a "
+            "saved paramstest as FixPanelID.")
         for w in (self._panel_shift, self._panel_rot):
             w.setFixedWidth(88)       # room for the " px" / "°" suffix
         self._panel_rounds.setFixedWidth(72)
+        self._panel_fix.setFixedWidth(72)
         pf3 = QtWidgets.QGridLayout(); pf3.setHorizontalSpacing(6); pf3.setVerticalSpacing(5)
         pf3.setContentsMargins(0, 0, 0, 0)
-        pf3.addWidget(S.LabelRight("max shift ±"), 0, 0); pf3.addWidget(self._panel_shift, 0, 1)
-        pf3.addWidget(S.LabelRight("rounds:"), 0, 2); pf3.addWidget(self._panel_rounds, 0, 3)
-        pf3.addWidget(S.LabelRight("rotation ±"), 1, 0); pf3.addWidget(self._panel_rot, 1, 1)
+        for r, c, lab, w in ((0, 0, "max shift ±", self._panel_shift),
+                             (0, 2, "rounds:", self._panel_rounds),
+                             (1, 0, "rotation ±", self._panel_rot),
+                             (1, 2, "fixed panel:", self._panel_fix)):
+            lw = S.LabelRight(lab); lw.setToolTip(w.toolTip())
+            pf3.addWidget(lw, r, c); pf3.addWidget(w, r, c + 1)
         pf3.setColumnStretch(4, 1)
         pv.addLayout(pf3)
         self._panel_preset.currentTextChanged.connect(self._apply_panel_preset)
         for w in (self._pn_y, self._pn_z, self._ps_y, self._ps_z, self._pg_y, self._pg_z):
             w.valueChanged.connect(self._sync_panel_preset_label)
             w.valueChanged.connect(self._update_panel_size_note)
+            w.valueChanged.connect(self._update_panel_id_overlay)
+        for w in (self._pn_y, self._pn_z):
+            w.valueChanged.connect(self._sync_panel_fix_range)
+        self._panel_fix.valueChanged.connect(self._update_panel_id_overlay)
         grp_panel.toggled.connect(self._on_panel_group_toggled)
         self._panel_grp = grp_panel
         S.collapse_when_unchecked(grp_panel)
@@ -931,6 +1028,7 @@ class CalibrationTab(QtWidgets.QWidget):
         # the size note then decides for itself whether it is needed.
         grp_panel.toggled.connect(self._update_panel_size_note)
         self._sync_panel_preset_label()
+        self._sync_panel_fix_range()
         lv.addWidget(grp_panel)
 
         lv.addStretch(1)
@@ -1058,6 +1156,17 @@ class CalibrationTab(QtWidgets.QWidget):
             "centre — lets you verify orientation/ImTransOpt at a glance.")
         self._lab_axes_on.toggled.connect(self._on_lab_axes_toggled)
         tb.addWidget(self._lab_axes_on)
+        # Module numbers and boundaries of the Multi-panel card's grid, so the
+        # ids in the shift table / Fixed panel can be found on the frame.
+        self._panel_id_check = QtWidgets.QCheckBox("panelID")
+        self._panel_id_check.setToolTip(
+            "Overlay the module grid from the Multi-panel card: each module's "
+            "boundary and its id (iy × panels Z + iz, the id used by the "
+            "panel shifts and Fixed panel), drawn semi-transparent. The fixed "
+            "(reference) module is drawn in orange.")
+        self._panel_id_items: list = []
+        self._panel_id_check.toggled.connect(self._update_panel_id_overlay)
+        tb.addWidget(self._panel_id_check)
         self._axis_items: list = []
         for sig in (self._seed_bcy.valueChanged, self._seed_bcz.valueChanged):
             sig.connect(self._redraw_lab_axes_if_on)
@@ -1290,6 +1399,59 @@ class CalibrationTab(QtWidgets.QWidget):
         shape = np.empty((nz, ny), dtype=bool)
         codes = self._im_trans_codes()
         return _apply_im_trans(shape, codes).shape if codes else (nz, ny)
+
+    def _sync_panel_fix_range(self, *_):
+        """Fixed panel can name only a module of the current grid."""
+        self._panel_fix.setMaximum(max(self._pn_y.value() * self._pn_z.value() - 1, 0))
+
+    def _update_panel_id_overlay(self, *_):
+        """Draw (or clear) the module boundaries and ids over the image.
+
+        Drawn in the displayed (Transforms-applied) frame, the one the module
+        grid and the fit use, and carried into the lab frame with the image
+        like the ring overlay. Module (iy, iz) covers pixel columns
+        y0..y0+sy and rows z0..z0+sz (ImageItem pixel i spans [i, i+1))."""
+        if not hasattr(self, "_panel_id_check") or not hasattr(self, "_panel_fix"):
+            return                      # still building the UI
+        import pyqtgraph as pg
+        from midas_gui.calib import panel_module_rects
+        iv = self._img_view._iv
+        for it in self._panel_id_items:
+            iv.removeItem(it)
+        self._panel_id_items.clear()
+        if not self._panel_id_check.isChecked() or self._img_view._data is None:
+            return
+        rects = panel_module_rects(self._panel_layout_dict())
+        fix = self._panel_fix.value()
+        xs, ys, fx, fy = [], [], [], []
+        for k, y0, z0, sy, sz in rects:
+            bx = [y0, y0 + sy, y0 + sy, y0, y0, np.nan]
+            by = [z0, z0, z0 + sz, z0 + sz, z0, np.nan]
+            (fx if k == fix else xs).extend(bx)
+            (fy if k == fix else ys).extend(by)
+        tf = getattr(self._img_view, "_lab_tf", None)
+        for px, py, pen in ((xs, ys, pg.mkPen((0, 220, 255, 170), width=1)),
+                            (fx, fy, pg.mkPen((255, 150, 0, 230), width=2))):
+            if not px:
+                continue
+            item = pg.PlotDataItem(np.asarray(px, float), np.asarray(py, float),
+                                   pen=pen, connect="finite")
+            item.setZValue(20)
+            iv.addItem(item)
+            self._img_view.apply_lab_transform(item)
+            self._panel_id_items.append(item)
+        font = QtGui.QFont(); font.setBold(True); font.setPointSize(13)
+        for k, y0, z0, sy, sz in rects:
+            colour = (255, 150, 0, 210) if k == fix else (255, 255, 255, 140)
+            txt = pg.TextItem(str(k), color=colour, anchor=(0.5, 0.5))
+            txt.setFont(font)
+            pt = QtCore.QPointF(y0 + 0.5 * sy, z0 + 0.5 * sz)
+            if tf is not None:
+                pt = tf.map(pt)
+            txt.setPos(pt)
+            txt.setZValue(21)
+            iv.addItem(txt)
+            self._panel_id_items.append(txt)
 
     def _select_closest_panel_preset(self):
         """On ticking Multi-panel: keep a layout that already covers the image
@@ -2499,6 +2661,7 @@ class CalibrationTab(QtWidgets.QWidget):
                                           autorange=autorange, reset_levels=autorange)
         self._update_blank_frame_note()
         self._redraw_lab_axes_if_on()
+        self._update_panel_id_overlay()
 
     def _update_blank_frame_note(self):
         """Say so when the frame on screen is entirely empty.
@@ -3043,6 +3206,9 @@ class CalibrationTab(QtWidgets.QWidget):
             "lm_max_iter": self._lm_iter.value(),
             "device": self._device.currentText(),
             "build_residual_corr": self._build_rc.isChecked(),
+            # The fit's azimuthal bin (EtaBinSize, deg); calib.run_pipeline
+            # hands it to every route that bins a cake.
+            "eta_bin_size": self._fit_eta_bin.value(),
             # Where machine-generated intermediates go. The user-facing
             # working directory is `work_dir`; `scratch_dir` is the per-run
             # leaf inside its .midas_scratch/, which keeps two fits in one
@@ -3081,11 +3247,13 @@ class CalibrationTab(QtWidgets.QWidget):
             cfg["panel_shift_px"] = self._panel_shift.value()
             cfg["panel_rot_deg"] = self._panel_rot.value()
             cfg["panel_rounds"] = self._panel_rounds.value()
+            cfg["panel_fix_id"] = self._panel_fix.value()
             self._log.append("Multi-panel: " + self._panel_layout_text()
                              + f"; module shift ±{cfg['panel_shift_px']:g} px, "
                              + (f"rotation ±{cfg['panel_rot_deg']:g}°, "
                                 if cfg["panel_rot_deg"] > 0 else "no rotation, ")
-                             + f"{cfg['panel_rounds']} round(s)")
+                             + f"{cfg['panel_rounds']} round(s), fixed panel "
+                             + f"{cfg['panel_fix_id']}")
 
         if manual and any(k in manual for k in ("tx", "ty", "tz")):
             from midas_gui.calib import tilt_seed_effective
@@ -3564,6 +3732,7 @@ class CalibrationTab(QtWidgets.QWidget):
             float(getattr(g, "tx", 0.0) or 0.0),
             float(getattr(g, "BC_y", 0.0) or 0.0),
             float(getattr(g, "BC_z", 0.0) or 0.0))
+        self._update_panel_id_overlay()
 
     def _on_show_rings_toggled(self, visible):
         for item in self._ring_items:
@@ -3857,6 +4026,8 @@ class CalibrationTab(QtWidgets.QWidget):
             "panel_shift": self._panel_shift,
             "panel_rot": self._panel_rot,
             "panel_rounds": self._panel_rounds,
+            "panel_fix_id": self._panel_fix,
+            "fit_eta_bin": self._fit_eta_bin,
             "show_rings_check": self._show_rings_check,
             "cal_r_bin": self._cal_r_bin,
             "cal_eta_bin": self._cal_eta_bin,

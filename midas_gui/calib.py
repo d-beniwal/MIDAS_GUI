@@ -339,7 +339,7 @@ def _refine_dict(refine: dict) -> dict:
 def build_v1_params(seed, *, wavelength, pxY, pxZ, calibrant, NY, NZ,
                     refine: dict, n_iter: int, device: str,
                     min_ring_px: float = 120.0, max_ring_px: Optional[float] = None,
-                    tols: Optional[dict] = None):
+                    tols: Optional[dict] = None, eta_bin: Optional[float] = None):
     """Build a CalibrationParams (V1Params) from a seed.
 
     Mirrors the construction in ``pipelines/auto.py`` — RhoD is the BC-to-farthest
@@ -349,6 +349,9 @@ def build_v1_params(seed, *, wavelength, pxY, pxZ, calibrant, NY, NZ,
     the dataclass's own units: µm / px / deg / Å). Keys left out keep the
     dataclass default, and ``tols=None`` reproduces the object this built
     before tolerances were plumbed through at all.
+
+    ``eta_bin`` sets the E-step's azimuthal bin (``EtaBinSize``, degrees; the
+    cake always spans -180..180). None keeps the dataclass default (5).
     """
     from midas_calibrate.params import CalibrationParams
 
@@ -383,6 +386,8 @@ def build_v1_params(seed, *, wavelength, pxY, pxZ, calibrant, NY, NZ,
     for name, val in (tols or {}).items():
         if name in TOL_FIELDS and val is not None:
             setattr(v1, name, float(val))
+    if eta_bin is not None:
+        v1.EtaBinSize = float(eta_bin)
     v1.validate()
     return v1
 
@@ -498,15 +503,18 @@ def tiled_panel_summary(panel_u: dict, panel_layout: Optional[dict],
                       dtype=float) if dth is not None else np.zeros(len(dyz)))
     n_z = int(panel_layout["n_z"])
     bound = float((settings or {}).get("shift_px", 0) or 0)
-    lines = ["Module shifts (px; module id = iy*%d + iz, module 0 is the "
-             "reference):" % n_z,
+    ref = int((settings or {}).get("fix_panel_id", 0) or 0)
+    lines = ["Module shifts (px; module id = iy*%d + iz, module %d is the "
+             "reference):" % (n_z, ref),
              "   id  iy  iz       dY       dZ" + ("    dθ(°)" if np.any(dth) else "")]
     railed, untouched = [], []
     for k, (dy, dz) in enumerate(dyz):
         flag = ""
         if bound > 0 and max(abs(dy), abs(dz)) >= 0.98 * bound:
             flag = "  ← at bound"; railed.append(k)
-        elif k > 0 and dy == 0.0 and dz == 0.0:
+        elif k == ref:
+            flag = "  (reference)"
+        elif dy == 0.0 and dz == 0.0:
             flag = "  (no fits)"; untouched.append(k)
         lines.append(f"  {k:3d}  {k // n_z:2d}  {k % n_z:2d}  {dy:+7.3f}  {dz:+7.3f}"
                      + (f"  {dth[k]:+7.4f}" if np.any(dth) else "") + flag)
@@ -564,7 +572,8 @@ def _confirm_residual_bin(result):
 
 def normalize_result(raw, mode: str, *, NY, NZ, pxY, pxZ, wavelength,
                      panel_layout: Optional[dict] = None,
-                     scratch: Optional[str] = None, stem: str = ""):
+                     scratch: Optional[str] = None, stem: str = "",
+                     fix_panel_id: int = 0):
     """Return an AutoCalibrationResult regardless of which pipeline produced raw.
 
     Every branch's result goes out through :func:`_confirm_residual_bin`; see
@@ -580,15 +589,29 @@ def normalize_result(raw, mode: str, *, NY, NZ, pxY, pxZ, wavelength,
     one_shot + panel_layout, run_pipeline internally routes through
     autocalibrate_four_stage (which exposes stage2.unpacked); we detect this
     by checking for a ``.stage2`` attribute on the raw result.
+
+    ``fix_panel_id``: the reference module the run held at zero shift
+    (``cfg["panel_fix_id"]``); recorded on a multi-panel result as
+    ``result.fix_panel_id`` (MIDAS ``FixPanelID``).
     """
-    return _confirm_residual_bin(_normalize_result_impl(
+    fix = int(getattr(raw, "_fix_panel_id", fix_panel_id) or 0)
+    if mode == "first_time":
+        fix = 0                      # takes no reference module; always 0
+    result = _confirm_residual_bin(_normalize_result_impl(
         raw, mode, NY=NY, NZ=NZ, pxY=pxY, pxZ=pxZ, wavelength=wavelength,
-        panel_layout=panel_layout, scratch=scratch, stem=stem))
+        panel_layout=panel_layout, scratch=scratch, stem=stem, fix_panel_id=fix))
+    if getattr(result, "panel_layout", None):
+        try:
+            result.fix_panel_id = fix
+        except AttributeError:
+            pass
+    return result
 
 
 def _normalize_result_impl(raw, mode: str, *, NY, NZ, pxY, pxZ, wavelength,
                            panel_layout: Optional[dict] = None,
-                           scratch: Optional[str] = None, stem: str = ""):
+                           scratch: Optional[str] = None, stem: str = "",
+                           fix_panel_id: int = 0):
     """The per-mode conversion itself; see :func:`normalize_result`."""
     if mode == "frozen_point_one_shot":
         result = _normalize_result_impl(
@@ -612,8 +635,7 @@ def _normalize_result_impl(raw, mode: str, *, NY, NZ, pxY, pxZ, wavelength,
             residual_map=getattr(raw, "residual_corr_map", None),
             residual_bin_path=getattr(raw, "_residual_bin_path", None))
         result.im_trans = tuple(getattr(raw, "_im_trans", ()) or ())
-        fix_id = int(getattr(raw.spec, "fix_panel_id", 0) or 0)
-        panel_u = _extract_panel_unpacked(raw.unpacked, fix_id)
+        panel_u = _extract_panel_unpacked(raw.unpacked, fix_panel_id)
         if panel_u:
             result._panel_unpacked = panel_u
             _attach_panel_result(result, panel_u, panel_layout, scratch, stem)
@@ -669,7 +691,7 @@ def _normalize_result_impl(raw, mode: str, *, NY, NZ, pxY, pxZ, wavelength,
         result = _auto_result_from_unpacked(
             pv.unpacked, NY=NY, NZ=NZ, pxY=pxY, pxZ=pxZ,
             wavelength=wavelength, strain=strain)
-        panel_u = _extract_panel_unpacked(pv.unpacked)
+        panel_u = _extract_panel_unpacked(pv.unpacked, fix_panel_id)
         if panel_u:
             result._panel_unpacked = panel_u
             _attach_panel_result(result, panel_u, panel_layout, scratch, stem)
@@ -681,7 +703,7 @@ def _normalize_result_impl(raw, mode: str, *, NY, NZ, pxY, pxZ, wavelength,
         result = _auto_result_from_unpacked(
             pv.unpacked, NY=NY, NZ=NZ, pxY=pxY, pxZ=pxZ,
             wavelength=wavelength, strain=strain)
-        panel_u = _extract_panel_unpacked(pv.unpacked)
+        panel_u = _extract_panel_unpacked(pv.unpacked, fix_panel_id)
         if panel_u:
             result._panel_unpacked = panel_u
             _attach_panel_result(result, panel_u, panel_layout, scratch, stem)
@@ -690,7 +712,7 @@ def _normalize_result_impl(raw, mode: str, *, NY, NZ, pxY, pxZ, wavelength,
     if effective_mode == "bayesian":
         result = _auto_result_from_unpacked(
             raw.map_unpacked, NY=NY, NZ=NZ, pxY=pxY, pxZ=pxZ, wavelength=wavelength)
-        panel_u = _extract_panel_unpacked(raw.map_unpacked)
+        panel_u = _extract_panel_unpacked(raw.map_unpacked, fix_panel_id)
         if panel_u:
             result._panel_unpacked = panel_u
             _attach_panel_result(result, panel_u, panel_layout, scratch, stem)
@@ -705,7 +727,7 @@ def _normalize_result_impl(raw, mode: str, *, NY, NZ, pxY, pxZ, wavelength,
     if effective_mode == "joint":
         result = _auto_result_from_unpacked(
             raw.map_unpacked, NY=NY, NZ=NZ, pxY=pxY, pxZ=pxZ, wavelength=wavelength)
-        panel_u = _extract_panel_unpacked(raw.map_unpacked)
+        panel_u = _extract_panel_unpacked(raw.map_unpacked, fix_panel_id)
         if panel_u:
             result._panel_unpacked = panel_u
             _attach_panel_result(result, panel_u, panel_layout, scratch, stem)
@@ -863,6 +885,8 @@ def run_pipeline(mode: str, image: np.ndarray, dark, cfg: dict):
     im_trans   = tuple(cfg.get("im_trans", ()))
     manual     = cfg.get("manual_seed")   # None or {"BC_y","BC_z","Lsd"}
     tols       = cfg.get("tols")          # None or a subset of TOL_FIELDS
+    eta_bin    = fit_eta_bin(cfg)         # None = backend default (5 deg)
+    fix_id     = int(cfg.get("panel_fix_id", 0) or 0)
     # Ring numbers (backend ``ring_nr``) the user unticked in "Rings…". Empty =
     # every ring, which leaves every branch below byte-for-byte as it was.
     rings_excl = sorted({int(r) for r in (cfg.get("rings_to_exclude") or ())})
@@ -951,7 +975,7 @@ def run_pipeline(mode: str, image: np.ndarray, dark, cfg: dict):
             v1 = build_v1_params(
                 seed, wavelength=wavelength, pxY=pxY, pxZ=pxZ, calibrant=calibrant,
                 NY=pNY, NZ=pNZ, refine=refine, n_iter=n_iter, device=device,
-                tols=tols)
+                tols=tols, eta_bin=eta_bin)
             build_rc = bool(cfg.get("build_residual_corr", True))
             bin_path = None
             if build_rc and cfg.get("scratch_dir"):
@@ -998,6 +1022,8 @@ def run_pipeline(mode: str, image: np.ndarray, dark, cfg: dict):
             # "Distortion" checkbox is off (see _distortion_coeffs).
             refine_distortion=(sorted(coeffs) if coeffs else False),
         )
+        if eta_bin is not None:
+            kwargs["eta_bin_size"] = eta_bin
         if pxZ:
             kwargs["pxZ"] = pxZ
         if im_trans:
@@ -1049,6 +1075,13 @@ def run_pipeline(mode: str, image: np.ndarray, dark, cfg: dict):
                   "'First-time' pipeline — it builds its own ring list and "
                   "takes no spec. Use One-shot, Four-stage, Bayesian or "
                   "Joint-cake to exclude rings.")
+        if eta_bin is not None:
+            print(f"[calib] WARNING: the fit η bin ({eta_bin:g}°) is ignored by "
+                  "the 'First-time' pipeline — it builds its own parameters "
+                  "with a fixed 5° bin.")
+        if panel_layout is not None and fix_id:
+            print(f"[calib] WARNING: fixed panel {fix_id} is ignored by the "
+                  "'First-time' pipeline — it always holds module 0.")
         a, b, c, alpha, beta, gamma = _LC.get(calibrant, _LC["CeO2"])
         kwargs = dict(
             lattice=(a, b, c, alpha, beta, gamma),
@@ -1097,9 +1130,9 @@ def run_pipeline(mode: str, image: np.ndarray, dark, cfg: dict):
         v1 = build_v1_params(
             seed, wavelength=wavelength, pxY=pxY, pxZ=pxZ, calibrant=calibrant,
             NY=pNY, NZ=pNZ, refine=refine, n_iter=n_iter, device=device,
-            tols=tols)
+            tols=tols, eta_bin=eta_bin)
         spec = _with_ring_exclusions(
-            _panel_spec(v1, panel_layout) if panel_layout is not None else None,
+            _panel_spec(v1, panel_layout, fix_id) if panel_layout is not None else None,
             v1, rings_excl)
         return autocalibrate_four_stage(v1, img, dark=dk, device=device,
                                         panel_layout=panel_layout, spec=spec,
@@ -1108,9 +1141,10 @@ def run_pipeline(mode: str, image: np.ndarray, dark, cfg: dict):
     if mode in ("bayesian", "joint"):
         img, dk, pNY, pNZ = _prep_transformed(image, dark, im_trans)
         v1 = _seed_and_v1(img, wavelength, pxY, pxZ, calibrant, pNY, pNZ,
-                          refine, n_iter, device, manual, tols=tols)
+                          refine, n_iter, device, manual, tols=tols,
+                          eta_bin=eta_bin)
         spec = _with_ring_exclusions(
-            _panel_spec(v1, panel_layout) if panel_layout is not None else None,
+            _panel_spec(v1, panel_layout, fix_id) if panel_layout is not None else None,
             v1, rings_excl)
         if mode == "bayesian":
             from midas_calibrate_v2.pipelines import autocalibrate_bayesian
@@ -1152,6 +1186,10 @@ def run_pipeline(mode: str, image: np.ndarray, dark, cfg: dict):
                   "iterate_frozen_point_until_stable builds its own spec each "
                   "iteration and takes none, so every ring is used. Use "
                   "One-shot to exclude rings.")
+        if eta_bin is not None:
+            print(f"[calib] note: the fit η bin ({eta_bin:g}°) does not apply "
+                  "to 'Frozen-point (high-tilt)' — it picks ring points "
+                  "directly instead of fitting an (η, R) cake.")
         v1 = _seed_and_v1(img, wavelength, pxY, pxZ, calibrant, pNY, pNZ,
                           refine, n_iter, device, manual)
         if device != "cpu":
@@ -1194,6 +1232,65 @@ def tiled_peak_width_um(px_um: float, shift_px: float) -> float:
     return max(800.0, 2.0 * (float(shift_px) + 2.5) * float(px_um))
 
 
+def fit_eta_bin(cfg: dict) -> Optional[float]:
+    """The fit's azimuthal bin (deg) from ``cfg["eta_bin_size"]``, or None
+    (= the backend default, 5) when unset or invalid."""
+    v = cfg.get("eta_bin_size")
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if 0 < v <= 360 else None
+
+
+def check_fix_panel_id(fix_id, n_panels: int) -> int:
+    """``fix_id`` as an int, or a clear error when it names no module."""
+    k = int(fix_id or 0)
+    if not 0 <= k < int(n_panels):
+        raise RuntimeError(
+            f"Fixed panel {k} does not exist: the module grid has {n_panels} "
+            f"modules (ids 0-{n_panels - 1}, id = iy*NZ + iz).")
+    return k
+
+
+def _swap_perm(n: int, k: int):
+    perm = list(range(n))
+    perm[0], perm[k] = k, 0
+    return perm
+
+
+def layout_with_reference(layout, k: int):
+    """``layout`` with module ids 0 and ``k`` swapped (index mask and centre
+    table), so a fit that always holds id 0 holds physical module ``k``.
+
+    The swap is the only change: each pixel keeps its own module's centre and
+    shift, just under the other id. ``k == 0`` returns ``layout`` itself."""
+    if not k:
+        return layout
+    import dataclasses
+    import torch
+    n_y, n_z = layout.n_panels_y, layout.n_panels_z
+    perm = torch.tensor(_swap_perm(n_y * n_z, k))
+    idx = layout.panel_index_mask.clone()
+    a, b = idx == 0, idx == k
+    idx[a], idx[b] = k, 0
+    return dataclasses.replace(
+        layout, panel_index_mask=idx,
+        panel_centers_y=layout.panel_centers_y.reshape(-1)[perm].reshape(n_y, n_z),
+        panel_centers_z=layout.panel_centers_z.reshape(-1)[perm].reshape(n_y, n_z))
+
+
+def relabel_panel_unpacked(unpacked: dict, k: int) -> dict:
+    """Per-module arrays fitted on :func:`layout_with_reference` put back in
+    physical module order (the swap is its own inverse)."""
+    out = dict(unpacked)
+    for key in _PANEL_KEYS:
+        v = out.get(key)
+        if v is not None and getattr(v, "shape", ()) and v.shape[0] > k:
+            out[key] = v[_swap_perm(v.shape[0], k)]
+    return out
+
+
 def run_tiled_panels(image: np.ndarray, dark, cfg: dict):
     """Calibrate a tiled detector (Pilatus, EIGER): global geometry, then
     per-module rigid shifts, alternated for ``panel_rounds`` rounds, then
@@ -1229,7 +1326,8 @@ def run_tiled_panels(image: np.ndarray, dark, cfg: dict):
     backend as a real mask (excluded from every cake cell), not zeroed.
 
     cfg: as :func:`run_pipeline`, plus ``panel_layout`` (required),
-    ``panel_shift_px``, ``panel_rot_deg``, ``panel_rounds``, ``panel_joint`` and the private
+    ``panel_shift_px``, ``panel_rot_deg``, ``panel_rounds``, ``panel_joint``,
+    ``panel_fix_id`` (the reference module held at zero shift), and the private
     ``_mask`` array (raw orientation) set by ``calib_cli``.
     """
     from midas_gui.constants import (
@@ -1254,10 +1352,18 @@ def run_tiled_panels(image: np.ndarray, dark, cfg: dict):
     rot_deg = float(cfg.get("panel_rot_deg", TILED_DEFAULT_ROT_DEG))
     rounds = max(1, int(cfg.get("panel_rounds", TILED_DEFAULT_ROUNDS)))
     joint = bool(cfg.get("panel_joint", True))
+    eta_bin = fit_eta_bin(cfg)
 
     img, dk, NY, NZ = _prep_transformed(image, dark, im_trans)
     layout = _build_panel_layout(layout_cfg)
     n_panels = layout.n_panels()
+    fix_id = check_fix_panel_id(cfg.get("panel_fix_id", 0), n_panels)
+    # single.autocalibrate always holds module 0 (it never passes
+    # spec.fix_panel_id on to the forward model), so another reference module
+    # is fitted by relabelling: the fit sees module fix_id as id 0 and vice
+    # versa, and the result is relabelled back below (see
+    # layout_with_reference). The gaps mask comes from the real layout.
+    fit_layout = layout_with_reference(layout, fix_id)
     gaps = panel_gap_mask(layout_cfg, img.shape)
     user_mask = _transform_mask(cfg.get("_mask"), im_trans)
     mask = gaps | (user_mask if user_mask is not None else False)
@@ -1271,7 +1377,8 @@ def run_tiled_panels(image: np.ndarray, dark, cfg: dict):
           f"modules of {layout.panel_size_y} x {layout.panel_size_z} px; "
           f"{int(gaps.sum())} gap px + {int(mask.sum() - gaps.sum())} other "
           f"masked px; module shift +/-{shift_px:g} px, rotation "
-          f"{'+/-%g deg' % rot_deg if rot_deg > 0 else 'off'}, {rounds} round(s)",
+          f"{'+/-%g deg' % rot_deg if rot_deg > 0 else 'off'}, {rounds} round(s), "
+          f"fixed (reference) module {fix_id}",
           flush=True)
 
     clean = np.clip(np.asarray(img, dtype=np.float32)
@@ -1285,7 +1392,9 @@ def run_tiled_panels(image: np.ndarray, dark, cfg: dict):
             "seed (Pick BC / Pick Ring + Lsd) and retry.")
     v1 = build_v1_params(
         seed, wavelength=wavelength, pxY=pxY, pxZ=pxZ, calibrant=calibrant,
-        NY=NY, NZ=NZ, refine=refine, n_iter=n_iter, device=device, tols=tols)
+        NY=NY, NZ=NZ, refine=refine, n_iter=n_iter, device=device, tols=tols,
+        eta_bin=eta_bin)
+    print(f"[calib] E-step η bin {v1.EtaBinSize:g} deg", flush=True)
     # The E-step measures each ring in a fixed radial window centred where the
     # GLOBAL geometry puts it (the cake knows nothing of module shifts), with
     # an intensity centroid over that window. A module that sits d px off
@@ -1348,7 +1457,7 @@ def run_tiled_panels(image: np.ndarray, dark, cfg: dict):
                   f"held)", flush=True)
             cur = autocalibrate(v1, img, spec=_spec(cur.unpacked, shifts, theta,
                                                     globals_free=True),
-                                panel_layout=layout, build_residual_corr=False,
+                                panel_layout=fit_layout, build_residual_corr=False,
                                 **common)
             trace.append(("globals", k, _best(cur), float(cur.unpacked["Lsd"])))
         last = k == rounds and not joint
@@ -1356,7 +1465,7 @@ def run_tiled_panels(image: np.ndarray, dark, cfg: dict):
               flush=True)
         cur = autocalibrate(v1, img, spec=_spec(cur.unpacked, shifts, theta,
                                                 globals_free=False),
-                            panel_layout=layout,
+                            panel_layout=fit_layout,
                             build_residual_corr=build_rc and last,
                             residual_corr_path=bin_path if last else None,
                             **common)
@@ -1372,7 +1481,7 @@ def run_tiled_panels(image: np.ndarray, dark, cfg: dict):
         # a synthetic 3x4 render 10 rounds still left ty at -0.07 deg vs the
         # true +0.08. One final stage that refines both together, started
         # from the alternated values, lands on the truth (ty 0.076, Lsd
-        # +45 ppm). Module 0 stays the gauge (fix_panel_id 0).
+        # +45 ppm). Module fix_id stays the gauge.
         #
         # midas_calibrate_v2's calibrate() warns that a joint stage
         # "diverges" with a panel-unaware E-step (pipelines/auto.py, cold
@@ -1386,7 +1495,7 @@ def run_tiled_panels(image: np.ndarray, dark, cfg: dict):
         cur = autocalibrate(v1, img, spec=_spec(alt.unpacked, shifts, theta,
                                                 globals_free=True,
                                                 panels_free=True),
-                            panel_layout=layout,
+                            panel_layout=fit_layout,
                             build_residual_corr=build_rc,
                             residual_corr_path=bin_path, **common)
         shifts = cur.unpacked["panel_delta_yz"].detach().clone()
@@ -1403,24 +1512,27 @@ def run_tiled_panels(image: np.ndarray, dark, cfg: dict):
             # against the kept geometry (the joint stage overwrote it).
             cur = autocalibrate(v1, img, spec=_spec(alt.unpacked, alt_shifts,
                                                     alt_theta, globals_free=False),
-                                panel_layout=layout,
+                                panel_layout=fit_layout,
                                 build_residual_corr=build_rc,
                                 residual_corr_path=bin_path, **common)
             if not build_rc:
                 cur = alt
             joint = False
+    if fix_id:
+        cur.unpacked = relabel_panel_unpacked(cur.unpacked, fix_id)
+    cur._fix_panel_id = fix_id
     cur._residual_bin_path = (bin_path if bin_path and os.path.isfile(bin_path)
                               else None)
     cur._im_trans = im_trans
     cur._tiled_trace = trace
     cur._rho_d_um = float(v1.RhoD)
     cur._tiled_settings = dict(shift_px=shift_px, rot_deg=rot_deg, rounds=rounds,
-                              joint=joint)
+                              joint=joint, fix_panel_id=fix_id)
     return cur
 
 
 def _seed_and_v1(image, wavelength, pxY, pxZ, calibrant, NY, NZ,
-                 refine, n_iter, device, manual, tols=None):
+                 refine, n_iter, device, manual, tols=None, eta_bin=None):
     """Seed (manual or auto) → build_v1_params. Shared by advanced pipelines.
 
     ``image`` must already be im_trans-transformed (via ``_prep_transformed``)
@@ -1433,7 +1545,8 @@ def _seed_and_v1(image, wavelength, pxY, pxZ, calibrant, NY, NZ,
             "Auto-seed failed. Enable manual seed (Pick BC / Pick Ring + Lsd).")
     return build_v1_params(
         seed, wavelength=wavelength, pxY=pxY, pxZ=pxZ, calibrant=calibrant,
-        NY=NY, NZ=NZ, refine=refine, n_iter=n_iter, device=device, tols=tols)
+        NY=NY, NZ=NZ, refine=refine, n_iter=n_iter, device=device, tols=tols,
+        eta_bin=eta_bin)
 
 
 def _gap_arg(g):
@@ -1466,6 +1579,23 @@ def panel_layout_extent(layout: dict) -> tuple:
     ny = n_y * int(layout["sy"]) + sum(_gaps(layout.get("gap_y", 0), n_y))
     nz = n_z * int(layout["sz"]) + sum(_gaps(layout.get("gap_z", 0), n_z))
     return ny, nz
+
+
+def panel_module_rects(layout: dict) -> list:
+    """``[(id, y0, z0, sy, sz), ...]`` for every module of a grid, with the
+    backend's id (``PanelLayout.regular``: id = iy * n_z + iz) and pixel
+    start/size along Y (columns) and Z (rows)."""
+    n_y, n_z = int(layout["n_y"]), int(layout["n_z"])
+    sy, sz = int(layout["sy"]), int(layout["sz"])
+    gy, gz = _gaps(layout.get("gap_y", 0), n_y), _gaps(layout.get("gap_z", 0), n_z)
+    ys = [0]
+    for g in gy:
+        ys.append(ys[-1] + sy + int(g))
+    zs = [0]
+    for g in gz:
+        zs.append(zs[-1] + sz + int(g))
+    return [(iy * n_z + iz, ys[iy], zs[iz], sy, sz)
+            for iy in range(n_y) for iz in range(n_z)]
 
 
 def panel_gap_mask(layout: dict, shape) -> np.ndarray:
@@ -1544,7 +1674,7 @@ def detect_tiled_layout(image) -> Optional[str]:
     return name if float(np.mean(arr[gaps] <= 0)) >= 0.9 else None
 
 
-def _panel_spec(v1_params, panel_layout):
+def _panel_spec(v1_params, panel_layout, fix_panel_id: int = 0):
     """A CalibrationSpec with per-panel rigid-shift parameters
     (panel_delta_yz/panel_delta_theta) registered as refinable.
 
@@ -1564,4 +1694,7 @@ def _panel_spec(v1_params, panel_layout):
     spec = spec_from_v1_params(v1_params)
     add_panel_parameters(spec, panel_layout.n_panels(),
                          tol_shift_px=3.0, tol_rot_deg=1.0)
+    # The single_pv pipelines (four_stage, bayesian, joint) pass
+    # spec.fix_panel_id through to the forward model.
+    spec.fix_panel_id = check_fix_panel_id(fix_panel_id, panel_layout.n_panels())
     return spec

@@ -502,3 +502,50 @@ def test_every_save_puts_all_sidecars_in_the_calibration_folder(
     assert len([r for r in rows if r.strip()]) == 2
     # Originals untouched.
     assert src_ps.is_file() and src_rcm.is_file()
+
+
+def test_fit_eta_bin_reaches_every_cake_route(monkeypatch):
+    """The Parameters card's η bin (cfg["eta_bin_size"]) becomes EtaBinSize on
+    the v1 params the v1-based routes bin their cake with, and eta_bin_size
+    on calibrate()."""
+    import numpy as np
+    import midas_gui.calib as calib_mod
+    import midas_calibrate_v2
+    import midas_calibrate_v2.pipelines.single as single_mod
+    from midas_gui.calib import build_v1_params, fit_eta_bin
+
+    assert build_v1_params(_V1_SEED, **_V1_KW).EtaBinSize == pytest.approx(5.0)
+    assert build_v1_params(_V1_SEED, **_V1_KW, eta_bin=1.0).EtaBinSize == pytest.approx(1.0)
+    assert fit_eta_bin({}) is None and fit_eta_bin({"eta_bin_size": 0}) is None
+    assert fit_eta_bin({"eta_bin_size": 2.5}) == 2.5
+
+    seen = {}
+
+    def fake_calibrate(image, *, eta_bin_size=None, **_k):
+        seen["calibrate"] = eta_bin_size
+        return SimpleNamespace()
+
+    def fake_auto(v1, *_a, **_k):
+        seen["autocalibrate"] = v1.EtaBinSize
+        return SimpleNamespace()
+
+    monkeypatch.setattr(midas_calibrate_v2, "calibrate", fake_calibrate)
+    monkeypatch.setattr(single_mod, "autocalibrate", fake_auto)
+    cfg = {"wavelength": 0.1729, "pxY": 200.0, "pxZ": 200.0, "calibrant": "CeO2",
+           "refine": {}, "n_iter": 1, "lm_max_iter": 10, "device": "cpu",
+           "im_trans": (), "build_residual_corr": False, "eta_bin_size": 2.0,
+           "manual_seed": {"BC_y": 1024.0, "BC_z": 1024.0, "Lsd": 1_000_000.0}}
+    img = np.zeros((256, 256), dtype=np.float32)
+    calib_mod.run_pipeline("one_shot", img, None, cfg)
+    assert seen["calibrate"] == pytest.approx(2.0)
+    calib_mod.run_pipeline("one_shot", img, None, dict(cfg, tols={"tolLsd": 2000.0}))
+    assert seen["autocalibrate"] == pytest.approx(2.0)
+
+
+def test_fit_eta_bin_in_the_parameters_card_and_cfg(app):
+    from midas_gui.tab_calibrate import CalibrationTab
+    tab = CalibrationTab()
+    assert tab._fit_eta_bin.value() == pytest.approx(5.0)
+    assert tab._fit_eta_bin.parent() is not None
+    assert "fit_eta_bin" in tab._state_widgets()
+    assert "panel_fix_id" in tab._state_widgets()
