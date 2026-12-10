@@ -3450,6 +3450,49 @@ class OutputFormatSelector(QtWidgets.QWidget):
         self._sync_button_text()
 
 
+def import_companion_fields(target, provider) -> list:
+    """Copy ``provider``'s Dark/Bright/Background and mask onto ``target``
+    (two loader panels of the same family), after their Data was imported:
+    data and its corrections travel together.
+
+    A field is copied only when the source has it (enabled, with a path),
+    with its bright mode / background scale; a field the source lacks keeps
+    the target's own. The mask replaces the target's file/folder mask
+    sources whenever the source has any mask (see
+    :meth:`MaskSelector.copy_sources_from`). Returns the names copied.
+
+    Both panels expose ``_dark_sel``/``_bright_sel``/``_bg_sel`` and
+    ``_mask_pairs(provider)`` -> ``[(target_mask, source_mask), ...]``."""
+    got = []
+    label = getattr(provider, "_registry_label", "")
+    for name, attr in (("dark", "_dark_sel"), ("bright", "_bright_sel"),
+                       ("background", "_bg_sel")):
+        mine, theirs = getattr(target, attr, None), getattr(provider, attr, None)
+        if mine is None or theirs is None:
+            continue
+        desc = theirs.describe_source(label)
+        if desc is None:
+            continue
+        for w in ("_mode", "_mode_combo"):
+            a, b = getattr(mine, w, None), getattr(theirs, w, None)
+            if a is not None and b is not None:
+                a.setCurrentIndex(b.currentIndex())
+        a, b = getattr(mine, "_scale", None), getattr(theirs, "_scale", None)
+        if a is not None and b is not None:
+            a.setValue(b.value())
+        mine.setChecked(True)
+        mine._apply_imported_source(desc)
+        got.append(name)
+    copied_mask = False
+    for mine, theirs in target._mask_pairs(provider):
+        if theirs is not None and theirs.has_sources():
+            mine.copy_sources_from(theirs)
+            copied_mask = True
+    if copied_mask:
+        got.append("mask")
+    return got
+
+
 def _fmt_source_desc(desc: dict) -> str:
     """Human-readable "Import from…" menu label for one
     ``data_bridge.DataSourceRegistry`` descriptor — shared by every
@@ -3457,6 +3500,8 @@ def _fmt_source_desc(desc: dict) -> str:
     if desc["kind"] == "buffer":
         n = len(desc["provider"]._buffer) if desc["provider"]._buffer else 0
         return f"{desc['label']}: Buffer ({n} frames)"
+    if desc["kind"] == "mask":
+        return f"{desc['label']}: {desc['provider'].summary()}"
     path = desc["path"]
     if isinstance(path, list):
         return f"{desc['label']}: {len(path)} files"
@@ -4019,6 +4064,8 @@ class MaskSelector(QtWidgets.QGroupBox):
         self._sources: list = []          # dicts: {kind, path, mask(cache), row(QWidget)}
         self._tab1_mask = None
         self._mask_warning = None         # set by composite_mask() when a source is dropped
+        self._registry = None             # DataSourceRegistry, set by set_registry()
+        self._exclude_label = None
         v = QtWidgets.QVBoxLayout(self)
         v.setContentsMargins(6, 4, 6, 6); v.setSpacing(4)
         self._list = QtWidgets.QVBoxLayout(); self._list.setSpacing(2)
@@ -4035,6 +4082,18 @@ class MaskSelector(QtWidgets.QGroupBox):
                 b.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
                 b.setStyleSheet("padding:0 8px;font-size:11px")
         row.addWidget(bf); row.addWidget(bd)
+        # Another tab's mask sources (shown once a registry is bound).
+        self._import_btn = QtWidgets.QToolButton()
+        self._import_btn.setText("Import…" if compact else "Import from…")
+        self._import_btn.setToolTip(
+            "Use the mask of another tab (its mask files/folders, and the "
+            "Mask-tab mask if it has one), replacing this card's files/folders.")
+        self._import_btn.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self._import_menu = QtWidgets.QMenu(self._import_btn)
+        self._import_menu.aboutToShow.connect(self._populate_import_menu)
+        self._import_btn.setMenu(self._import_menu)
+        self._import_btn.setVisible(False)
+        row.addWidget(self._import_btn)
         self._status = QtWidgets.QLabel("No mask.")
         self._status.setStyleSheet(f"color:{S.MUTED};font-size:10px"); self._status.setWordWrap(True)
         if compact:
@@ -4043,6 +4102,58 @@ class MaskSelector(QtWidgets.QGroupBox):
         else:
             v.addLayout(row)
             v.addWidget(self._status)
+
+    # ── cross-tab import (data_bridge.DataSourceRegistry) ───────────
+    def set_registry(self, registry, *, exclude_label=None):
+        """Offer other tabs' masks in this card's "Import from…" menu;
+        ``exclude_label`` is the owning panel's own registry label."""
+        self._registry = registry
+        self._exclude_label = exclude_label
+        self._import_btn.setVisible(registry is not None)
+
+    def has_sources(self) -> bool:
+        return bool(self._sources)
+
+    def summary(self) -> str:
+        n = len(self._sources)
+        return "mask (" + ", ".join(self._source_label(e) for e in self._sources) + ")" \
+            if n <= 2 else f"mask ({n} sources)"
+
+    def describe_source(self, label: str):
+        """This mask as an importable source (field "mask"), or None."""
+        if not self._sources:
+            return None
+        return {"kind": "mask", "field": "mask", "provider": self, "label": label}
+
+    def _populate_import_menu(self):
+        menu = self._import_menu
+        menu.clear()
+        sources = (self._registry.available(field="mask")
+                   if self._registry is not None else [])
+        sources = [d for d in sources if d.get("label") != self._exclude_label
+                   and d.get("provider") is not self]
+        if not sources:
+            menu.addAction("(no mask elsewhere)").setEnabled(False)
+            return
+        for desc in sources:
+            menu.addAction(_fmt_source_desc(desc),
+                           lambda d=desc: self.copy_sources_from(d["provider"]))
+
+    def copy_sources_from(self, other: "MaskSelector") -> None:
+        """Make this card's mask ``other``'s: its file/folder sources (with
+        their include ticks) replace this card's, and its Mask-tab mask is
+        taken when this card has none of its own. The Mask-tab row is
+        app-managed (``set_tab1_mask``), so an existing one is left alone."""
+        if other is None or other is self:
+            return
+        for e in [e for e in self._sources if e["kind"] != "tab1"]:
+            self._remove(e)
+        for e in other._sources:
+            if e["kind"] in ("file", "folder") and e.get("path"):
+                self._add_source(e["kind"], e["path"], enabled=e.get("enabled", True))
+        if other._tab1_mask is not None and self._tab1_mask is None:
+            self.set_tab1_mask(other._tab1_mask)
+        self._refresh(); self.maskChanged.emit()
 
     def _add_row(self, entry, label, at_top=False):
         rw = QtWidgets.QWidget()
@@ -5252,6 +5363,11 @@ class DataLoaderPanel(QtWidgets.QWidget):
         registry.register(label, self)
         for sel in (self._dark_sel, self._bright_sel, self._bg_sel):
             sel.set_registry(registry, exclude_label=label)
+        self._mask_sel.set_registry(registry, exclude_label=label)
+
+    def _mask_pairs(self, provider):
+        """(this panel's mask, ``provider``'s) for import_companion_fields."""
+        return [(self._mask_sel, getattr(provider, "_mask_sel", None))]
 
     def _describe_data_field(self):
         """Live snapshot of this panel's own Data (field="data"), or None if
@@ -5265,7 +5381,7 @@ class DataLoaderPanel(QtWidgets.QWidget):
             return None
         return {"kind": "path", "path": raw,
                 "dataset": self._dataset() if (isinstance(raw, str) and is_h5(raw)) else None,
-                "field": "data", "label": self._registry_label}
+                "field": "data", "label": self._registry_label, "provider": self}
 
     def describe_source(self):
         """Live snapshot of what this panel currently offers other panels —
@@ -5281,6 +5397,9 @@ class DataLoaderPanel(QtWidgets.QWidget):
             d = sel.describe_source(self._registry_label)
             if d is not None:
                 out.append(d)
+        m = self._mask_sel.describe_source(self._registry_label)
+        if m is not None:
+            out.append(m)
         return out
 
     def _populate_import_menu(self):
@@ -5297,6 +5416,8 @@ class DataLoaderPanel(QtWidgets.QWidget):
             menu.addAction(_fmt_source_desc(desc), lambda d=desc: self._apply_imported_source(d))
 
     def _apply_imported_source(self, desc: dict):
+        """Import another tab's Data and, with it, every correction it has:
+        Dark/Bright/Background and the mask (see import_companion_fields)."""
         if desc["kind"] == "path":
             self._clear_external()
             path = desc["path"]
@@ -5305,11 +5426,16 @@ class DataLoaderPanel(QtWidgets.QWidget):
                 self._load()
             else:
                 self.set_path(path, dataset=desc.get("dataset"))
-            return
-        if self._mode == "stream":
+        elif self._mode == "stream":
             self._import_buffer_via_tempfile(desc["provider"])
         else:
             self.use_external_buffer(desc["provider"])
+        provider = desc.get("provider")
+        if isinstance(provider, DataLoaderPanel) and provider is not self:
+            got = import_companion_fields(self, provider)
+            if got:
+                self._info.setText(self._info.text()
+                                   + f"\nAlso imported: {', '.join(got)}")
 
     def use_external_buffer(self, provider) -> None:
         """Delegate this panel's data entirely to `provider` (another

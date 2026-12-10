@@ -28,7 +28,8 @@ from midas_gui import hydra
 from midas_gui.hydra import panel_for_file
 from midas_gui import style as S
 from midas_gui.dialogs import BrowseFilesDialog
-from midas_gui.widgets import _convert_radial, _XUNIT_LABEL, MaskSelector, _fmt_source_desc
+from midas_gui.widgets import (_convert_radial, _XUNIT_LABEL, MaskSelector,
+                               _fmt_source_desc, import_companion_fields)
 
 
 class _VerticalToggleButton(QtWidgets.QAbstractButton):
@@ -1088,7 +1089,8 @@ class HydraLoaderPanel(QtWidgets.QWidget):
         if raw:
             out.append({"kind": "path", "path": raw,
                        "dataset": self.DATASET if is_h5(raw) else None,
-                       "field": "data", "label": self._registry_label})
+                       "field": "data", "label": self._registry_label,
+                       "provider": self})
         for sel in (self._dark_sel, self._bright_sel, self._bg_sel):
             d = sel.describe_source(self._registry_label)
             if d is not None:
@@ -1112,7 +1114,22 @@ class HydraLoaderPanel(QtWidgets.QWidget):
             menu.addAction(_fmt_source_desc(desc), lambda d=desc: self._apply_imported_source(d))
 
     def _apply_imported_source(self, desc: dict):
+        """Import another Hydra tab's Data and, with it, its Dark/Bright/
+        Background and per-panel masks (see import_companion_fields).
+        Corrections from a single-detector tab are not carried: they belong
+        to one detector, not to the four panels."""
         self._set_path(desc["path"])
+        provider = desc.get("provider")
+        if isinstance(provider, HydraLoaderPanel) and provider is not self:
+            got = import_companion_fields(self, provider)
+            if got:
+                self._info_lbl.setText(self._info_lbl.text()
+                                       + f"\nAlso imported: {', '.join(got)}")
+
+    def _mask_pairs(self, provider):
+        """(this panel's ge<n> mask, ``provider``'s) for every panel n."""
+        theirs = getattr(provider, "_mask_sels", {}) or {}
+        return [(sel, theirs.get(n)) for n, sel in self._mask_sels.items()]
 
     def detected_geometry(self) -> dict:
         """Best-effort pxY/wavelength_A auto-detected from the current anchor
