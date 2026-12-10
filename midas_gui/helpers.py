@@ -589,6 +589,10 @@ _DETECTOR_FILENAME_TAGS = (
     (".vrx", "vrx"),
     (".pxrd", "pxrd"), (".pixi", "pxrd"),
     (".pmg", "pimega"),
+    # Pilatus frames at 1-ID-E are written "<sample>_Pil_<...>.tiff"; the full
+    # word is matched too. Pixel 172 um (every Pilatus model).
+    ("_pil_", "pilatus"), ("pilatus", "pilatus"),
+    ("eiger", "eiger"),
 )
 # Pixel size (µm) for each recognized detector tag.
 #
@@ -600,7 +604,8 @@ _DETECTOR_FILENAME_TAGS = (
 # geometry saved from that card described the GE's pixel, not the Pixirad's.
 # 62 µm is the PIXIRAD CdTe pitch and is already what constants.PIXEL_PRESETS
 # offers under "Pixirad".
-_DETECTOR_PIXEL_UM = {"ge": 200.0, "vrx": 150.0, "pimega": 55.0, "pxrd": 62.0}
+_DETECTOR_PIXEL_UM = {"ge": 200.0, "vrx": 150.0, "pimega": 55.0, "pxrd": 62.0,
+                      "pilatus": 172.0, "eiger": 75.0}
 # HDF5 dataset holding the beam energy (keV) used to derive wavelength, on the
 # beamlines above — confirmed as the authoritative source over the other
 # energy-like datasets present in these files (HRM/IDEnergy readbacks, which
@@ -609,13 +614,33 @@ _ENERGY_DATASET = "instrument/HEM/Energy"
 
 
 def detect_detector_from_filename(path: str) -> Optional[str]:
-    """Detector tag ("ge"/"vrx"/"pxrd") from a known filename convention, or
+    """Detector tag ("ge"/"vrx"/"pxrd"/"pilatus"/...) from a known filename convention, or
     None if the filename doesn't match any of them."""
     name = Path(path).name.lower()
     for tag, det in _DETECTOR_FILENAME_TAGS:
         if tag in name:
             return det
     return None
+
+
+# Beam energy written into the file name by the acquisition, e.g.
+# "CeO2_Pil_..._51p996keV_160762.tiff" (p = decimal point), "..._72keV_...",
+# "..._80.725keV_...". The number must not be glued to a preceding letter or
+# digit run that would make it part of another token.
+_KEV_IN_NAME = re.compile(r"(?<![0-9A-Za-z.])(\d{1,3}(?:[p.]\d+)?)\s*kev(?![A-Za-z0-9])",
+                          re.IGNORECASE)
+
+
+def detect_energy_kev_from_filename(path: str) -> Optional[float]:
+    """Beam energy (keV) encoded in the file name, or None.
+
+    Only a plausible X-ray energy (1-500 keV) is accepted, and only when the
+    name carries exactly one distinct value, so an ambiguous name never sets
+    the wavelength."""
+    vals = {float(m.group(1).lower().replace("p", "."))
+            for m in _KEV_IN_NAME.finditer(Path(path).name)}
+    vals = {v for v in vals if 1.0 <= v <= 500.0}
+    return vals.pop() if len(vals) == 1 else None
 
 
 def detect_wavelength_from_h5(path: str) -> Optional[float]:
@@ -654,6 +679,13 @@ def detect_geometry_from_path(path: str, *, profile: Optional[str] = None,
     px = _DETECTOR_PIXEL_UM.get(detect_detector_from_filename(path))
     if px is not None:
         out["pxY"] = px
+    # The energy in the file name wins over the HDF5 header: the name is set
+    # per scan, while the header's instrument/HEM/Energy is routinely stale
+    # (an AgBH frame "..._72keV_..." whose header still read 51 keV).
+    e_kev = detect_energy_kev_from_filename(path)
+    if e_kev is not None:
+        out["wavelength_A"] = HC_KEV_A / e_kev
+        return out
     # ``wavelength``: already read by the caller's own open of the file (the
     # Data loader's probe) — skips a separate re-open just for one scalar.
     wl = detect_wavelength_from_h5(path) if wavelength is _UNSET else wavelength
@@ -3082,10 +3114,87 @@ def _record_dspacing_calibrant(p, cal, result) -> None:
         p.extra["DSpacings"] = " ".join(f"{float(d):.6f}" for d in d_used)
 
 
-def write_standalone_paramstest(result, path, *, extra=None):
+def copy_geometry_sidecars(result, out_path) -> dict:
+    """Copy the files a calibration result's geometry depends on beside a
+    geometry file being saved, and return their new paths.
+
+    ``{"panel_shifts_path": ..., "residual_corr_bin_path": ...}`` -- each
+    ``<out stem>_panelshifts.txt`` / ``<out stem>_residual_corr.bin``, or
+    None when the result has no such file. The originals usually live in the
+    working directory's scratch folder (or a tempfile), which does not travel
+    with a saved file and may be deleted; both midas_integrate_v2 and the C
+    DetectorMapper open these paths as written, and v2 hard-fails on an
+    unreadable residual map but silently drops to zero panel shifts. A copy
+    that cannot be made falls back to the original path.
+    """
+    import shutil
+    out_path = Path(out_path)
+    out = {}
+    for key, suffix in (("panel_shifts_path", "_panelshifts.txt"),
+                        ("residual_corr_bin_path", "_residual_corr.bin")):
+        src = getattr(result, key, None)
+        if not src or not Path(str(src)).is_file():
+            out[key] = None
+            continue
+        dst = out_path.with_name(out_path.stem + suffix)
+        try:
+            if Path(src).resolve() != dst.resolve():
+                shutil.copyfile(src, dst)
+            out[key] = str(dst)
+        except OSError as e:
+            print(f"[save] note: could not copy {src} beside {out_path.name} "
+                  f"({e}); pointing at the original.", flush=True)
+            out[key] = str(src)
+    return out
+
+
+def _gap_list_str(g, n) -> str:
+    """``PanelGapsY``/``PanelGapsZ`` value: one width per gap (N-1 of them),
+    as MIDAS's C parser and ``midas_params`` read it."""
+    vals = list(g) if isinstance(g, (list, tuple)) else [int(g or 0)] * max(int(n) - 1, 0)
+    return " ".join(str(int(v)) for v in vals)
+
+
+def geometry_file_keys(result, *, sidecars: Optional[dict] = None) -> dict:
+    """The paramstest keys, beyond the core geometry, that MIDAS needs to
+    reproduce a calibration: the module grid (``NPanels*``, ``PanelSize*``,
+    ``PanelGaps*``), ``PanelShiftsFile`` and ``ResidualCorrectionMap``.
+    Paths come from ``sidecars`` (see :func:`copy_geometry_sidecars`) when
+    given, else from the result, and are written only for files that exist.
+    """
+    keys = {}
+    pl = getattr(result, "panel_layout", None)
+    if pl:
+        n_y, n_z = int(pl["n_y"]), int(pl["n_z"])
+        keys.update({
+            "NPanelsY": n_y, "NPanelsZ": n_z,
+            "PanelSizeY": int(pl["sy"]), "PanelSizeZ": int(pl["sz"]),
+            "PanelGapsY": _gap_list_str(pl.get("gap_y", 0), n_y),
+            "PanelGapsZ": _gap_list_str(pl.get("gap_z", 0), n_z),
+        })
+    src = sidecars if sidecars is not None else {
+        k: getattr(result, k, None)
+        for k in ("panel_shifts_path", "residual_corr_bin_path")}
+    ps, rcm = src.get("panel_shifts_path"), src.get("residual_corr_bin_path")
+    if pl and ps and Path(str(ps)).is_file():
+        keys["PanelShiftsFile"] = str(ps)
+    if rcm and Path(str(rcm)).is_file():
+        keys["ResidualCorrectionMap"] = str(rcm)
+    return keys
+
+
+def write_standalone_paramstest(result, path, *, extra=None, copy_sidecars=False):
     """Write a v1 ``paramstest.txt`` from an AutoCalibrationResult (no geometry
     dependency on a live pipeline). Single implementation shared by the Calibrate
-    and Export tabs. ``extra`` merges extra key/values into ``params.extra``."""
+    and Export tabs, Hydra and the batch-job/CLI records. ``extra`` merges extra
+    key/values into ``params.extra`` (and wins over the defaults below).
+
+    The module grid, ``PanelShiftsFile`` and ``ResidualCorrectionMap`` are
+    written from the result (:func:`geometry_file_keys`): without them a
+    multi-panel calibration integrates with zero module shifts and any
+    calibration loses its residual map. ``copy_sidecars`` copies those files
+    beside ``path`` first (:func:`copy_geometry_sidecars`) for a file meant to
+    be kept; off, the result's own paths are used (temporary job files)."""
     import math
     from midas_calibrate.params import CalibrationParams
     from midas_gui.constants import _SG, _LC
@@ -3104,11 +3213,51 @@ def write_standalone_paramstest(result, path, *, extra=None):
         val = (result.distortion or {}).get(v2n)
         if val is not None:
             setattr(p, v1n, float(val))
-    for k, v in (extra or {}).items():
+    sidecars = copy_geometry_sidecars(result, path) if copy_sidecars else None
+    for k, v in {**geometry_file_keys(result, sidecars=sidecars),
+                 **(extra or {})}.items():
         p.extra[k] = v
     p.write(str(path))
     set_paramstest_im_trans(path, getattr(result, "im_trans", None))
     return p
+
+
+#: Keys a template-based paramstest must take from the calibration, never
+#: from the template (see :func:`finish_template_paramstest`).
+_GEOMETRY_FILE_KEYS = ("NPanelsY", "NPanelsZ", "PanelSizeY", "PanelSizeZ",
+                       "PanelGapsY", "PanelGapsZ", "PanelShiftsFile",
+                       "ResidualCorrectionMap")
+
+
+def finish_template_paramstest(result, path, *, panel_shifts_path=None) -> None:
+    """Complete a paramstest written by ``ff_paramstest_from_auto_result``.
+
+    That writer carries every template line it does not replace, which
+    includes the template's module grid and ``PanelShiftsFile`` (some earlier
+    calibration's shifts), and it writes ``ResidualCorrectionMap`` only for a
+    map still held in memory, pointing into the scratch folder. Appending the
+    calibration's keys after the template's would leave each twice, and
+    MIDAS's FF zipper (``ffGenerateZipRefactor.parse_parameter_file``) turns a
+    repeated key into a LIST in the zarr. So: drop every such line, then
+    write the calibration's own (:func:`geometry_file_keys`) with the
+    sidecar files copied beside ``path``, and set ``ImTransOpt``.
+
+    A template's module grid is kept only when the calibration has none (it
+    then describes the detector, with zero shifts); its shifts never are.
+    ``panel_shifts_path``: a shifts sidecar the caller already wrote (the
+    Calibrate tab writes it from the in-memory refined shifts).
+    """
+    sidecars = copy_geometry_sidecars(result, path)
+    if panel_shifts_path:          # a sidecar the caller already wrote itself
+        sidecars["panel_shifts_path"] = str(panel_shifts_path)
+    keys = geometry_file_keys(result, sidecars=sidecars)
+    drop = {"PanelShiftsFile", "ResidualCorrectionMap"} | set(keys)
+    p = Path(path)
+    lines = [ln for ln in p.read_text().splitlines()
+             if not (ln.split()[:1] and ln.split()[0] in drop)]
+    lines += [f"{k} {v}" for k, v in keys.items()]
+    p.write_text("\n".join(lines) + "\n")
+    set_paramstest_im_trans(path, getattr(result, "im_trans", None))
 
 
 def set_paramstest_im_trans(path, codes) -> None:
@@ -3181,7 +3330,8 @@ def _spec_from_result_ns(r_bin, eta_bin, r_min: Optional[float] = None,
         Lsd=float(fields["Lsd"]), BC_y=float(fields["BC_y"]), BC_z=float(fields["BC_z"]),
         tx=float(fields.get("tx") or 0.0), ty=float(fields.get("ty") or 0.0),
         tz=float(fields.get("tz") or 0.0), wavelength_A=float(fields["wavelength_A"]),
-        distortion=fields.get("distortion") or {}, residual_corr_bin_path=None)
+        distortion=fields.get("distortion") or {},
+        residual_corr_bin_path=fields.get("residual_corr_bin_path"))
     kwargs = dict(RBinSize=float(r_bin), EtaBinSize=float(eta_bin))
     if r_min is not None:
         kwargs["RMin"] = r_min
@@ -3194,7 +3344,44 @@ def _spec_from_result_ns(r_bin, eta_bin, r_min: Optional[float] = None,
     spec = spec_from_calibration_result(ns, **kwargs)
     spec.TransOpt = list(fields.get("im_trans") or [])
     _apply_panel_fields(spec, fields.get("panel_layout"), fields.get("panel_shifts_path"))
-    return spec
+    return _drop_missing_residual_map(spec)
+
+
+def _usable_residual_map(rcm, geom_path, NY, NZ) -> Optional[str]:
+    """The residual-correction map a geometry file names, as a readable path
+    of the right size, or ``None`` (with a note saying why).
+
+    Resolved like ``PanelShiftsFile``: as written (absolute, or relative to
+    the working directory, which is how the C DetectorMapper opens it), else
+    the same file name beside the geometry file, where every midas-gui
+    writer puts its ``<stem>_residual_corr.bin`` copy and where a moved
+    calibration folder leaves it. The size check matters because
+    midas_integrate_v2 raises on a map that is not one float64 per pixel of
+    THIS detector, which would take down every integration built from an
+    otherwise complete geometry.
+    """
+    if not rcm:
+        return None
+    rcm = str(rcm)
+    if not Path(rcm).is_file():
+        beside = Path(geom_path).parent / Path(rcm).name
+        if not beside.is_file():
+            print(f"[geometry] note: residual correction map {rcm} (named in "
+                  f"{Path(geom_path).name}) was not found, here or beside the "
+                  f"file — loading the geometry without it.", flush=True)
+            return None
+        rcm = str(beside)
+    try:
+        n = Path(rcm).stat().st_size // 8
+        want = int(NY) * int(NZ) if NY and NZ else None
+    except (OSError, TypeError, ValueError):
+        return None
+    if want is not None and n != want:
+        print(f"[geometry] note: residual correction map {rcm} holds {n} "
+              f"values but the detector is {NY} x {NZ} = {want} pixels — "
+              f"ignoring it (it belongs to a different detector).", flush=True)
+        return None
+    return rcm
 
 
 def geometry_fields_from_file(path: str) -> dict:
@@ -3242,6 +3429,9 @@ def geometry_fields_from_file(path: str) -> dict:
             if beside.is_file():
                 ps = str(beside)
         fields["panel_shifts_path"] = ps
+        fields["residual_corr_bin_path"] = _usable_residual_map(
+            fields.get("residual_corr_bin_path"), p,
+            fields.get("NrPixelsY"), fields.get("NrPixelsZ"))
         return fields
 
     # ── calibration.json (GUI bare keys OR pipeline *_um/_px/_deg keys) ──
@@ -3261,7 +3451,10 @@ def geometry_fields_from_file(path: str) -> dict:
             tx=g("tx", "tx_deg"), ty=g("ty", "ty_deg"), tz=g("tz", "tz_deg"),
             wavelength_A=g("wavelength_A", "Wavelength"), distortion=c.get("distortion", {}),
             im_trans=c.get("im_trans"),   # None when absent -- see _norm
-            panel_layout=c.get("panel_layout"), panel_shifts_path=c.get("panel_shifts_path"))
+            panel_layout=c.get("panel_layout"), panel_shifts_path=c.get("panel_shifts_path"),
+            # GUI save: residual_corr_bin_path; backend calibrate() JSON:
+            # residual_corr_bin.
+            residual_corr_bin_path=g("residual_corr_bin_path", "residual_corr_bin"))
         missing = [k for k in ("NrPixelsY", "NrPixelsZ", "pxY", "Lsd", "BC_y", "BC_z",
                                "wavelength_A") if fields[k] is None]
         if missing:
@@ -3310,6 +3503,7 @@ def geometry_fields_from_file(path: str) -> dict:
     kv, p_vals, panel_kv = {}, {}, {}
     NY = NZ = None
     panel_shifts_path = None
+    residual_map_path = None
     for line in text.splitlines():
         parts = line.split()
         if not parts:
@@ -3344,6 +3538,8 @@ def geometry_fields_from_file(path: str) -> dict:
                 panel_kv["gap_z"] = [int(float(x)) for x in parts[1:]]
             elif key == "PanelShiftsFile":
                 panel_shifts_path = " ".join(parts[1:]) or None
+            elif key == "ResidualCorrectionMap":
+                residual_map_path = " ".join(parts[1:]) or None
             elif len(key) > 1 and key[0] == "p" and key[1:].isdigit():
                 p_vals[key] = float(parts[1])
         except (ValueError, IndexError):
@@ -3366,7 +3562,8 @@ def geometry_fields_from_file(path: str) -> dict:
         Lsd=kv["Lsd"], BC_y=kv["BC_y"], BC_z=kv["BC_z"], tx=kv.get("tx"), ty=kv.get("ty"),
         tz=kv.get("tz"), wavelength_A=kv["wavelength_A"], distortion=dist,
         im_trans=parse_im_trans(text),
-        panel_layout=panel_layout, panel_shifts_path=panel_shifts_path))
+        panel_layout=panel_layout, panel_shifts_path=panel_shifts_path,
+        residual_corr_bin_path=residual_map_path))
 
 
 def spec_from_geometry_file(path: str, r_bin: float, eta_bin: float,
@@ -3395,7 +3592,7 @@ def result_ns_from_geometry_file(path: str):
         tx=float(f["tx"]), ty=float(f["ty"]), tz=float(f["tz"]),
         wavelength_A=float(f["wavelength_A"]), distortion=f["distortion"],
         im_trans=list(f.get("im_trans") or []),
-        residual_corr_bin_path=None,
+        residual_corr_bin_path=f.get("residual_corr_bin_path"),
         panel_layout=f.get("panel_layout"), panel_shifts_path=f.get("panel_shifts_path"))
 
 

@@ -167,6 +167,8 @@ class ExportTab(QtWidgets.QWidget):
                 d = {k: v for k, v in vars(self._result).items()
                      if not k.startswith("_") and not hasattr(v, "numpy")}
                 d.pop("residual_corr_map", None); d.pop("iter_history", None)
+                from midas_gui.helpers import copy_geometry_sidecars
+                d.update(copy_geometry_sidecars(self._result, out / "calibration.json"))
                 (out / "calibration.json").write_text(json.dumps(d, indent=2, default=str))
                 written.append("calibration.json")
             if self._chk_ps.isChecked() and self._result is not None:
@@ -187,7 +189,7 @@ class ExportTab(QtWidgets.QWidget):
 
     def _write_paramstest(self, path):
         from midas_gui.helpers import write_standalone_paramstest
-        write_standalone_paramstest(self._result, path)
+        write_standalone_paramstest(self._result, path, copy_sidecars=True)
 
     # ── GSAS-II export ───────────────────────────────────────────────
     def _refresh_gsas_attempts(self):

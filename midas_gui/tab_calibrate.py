@@ -20,6 +20,8 @@ import pyqtgraph as pg
 
 from midas_gui.panel_toggle import install_panel_toggles
 from midas_gui.constants import (
+    TILED_DETECTOR_PRESETS, TILED_DEFAULT_SHIFT_PX, TILED_DEFAULT_ROT_DEG,
+    TILED_DEFAULT_ROUNDS,
     PIPELINES, DEFAULT_PIPELINE, restored_pipeline_label,
     DEFAULT_WAVELENGTH, DEFAULT_PIXEL_UM, DEFAULT_LSD_UM, DEFAULT_BC_Y,
     DEFAULT_BC_Z, DEFAULT_CALIBRANT_TIF, DEFAULT_STEP_BC,
@@ -33,6 +35,7 @@ from midas_gui.helpers import (
     pixel_readout_text,
     widgets_to_dict, apply_dict_to_widgets, im_trans_codes_from_checkboxes,
     link_im_trans_checkboxes, set_im_trans_codes, set_paramstest_im_trans,
+    finish_template_paramstest,
     paramstest_pairs, parse_dspacing_text, browse_start_dir, warn_if_path_missing,
     suggest_working_dir, check_output_dir_writable, scratch_dir, SCRATCH_DIRNAME)
 from midas_gui.widgets import (
@@ -122,6 +125,8 @@ class CalibrationTab(QtWidgets.QWidget):
         # to report an async projection failure back to the caller.
         self._last_proj_error: Optional[str] = None
         self._blank_skip_path = None      # file whose blank opening frame was skipped
+        self._tiled_detect_path = None    # file already checked for a tiled-detector grid
+        self._panel_preset_applying = False
         self._build_ui()
         self._loader.set_path(DEFAULT_CALIBRANT_TIF)
         # Connected after the bundled demo image loads above, deliberately
@@ -354,7 +359,10 @@ class CalibrationTab(QtWidgets.QWidget):
             "One-shot: default calibration.\n"
             "Frozen-point: fast / high-tilt calibration.\n"
             "Frozen-point + One-shot: use the Frozen-point solution to seed "
-            "One-shot refinement. GUI ± ranges apply to the One-shot stage only.")
+            "One-shot refinement. GUI ± ranges apply to the One-shot stage only.\n"
+            "Multi-panel (tiled detector): Pilatus / EIGER. Global geometry, "
+            "then per-module shifts with the globals held, then both together "
+            "(set the module grid in 'Multi-panel detector').")
         pipe.body.addWidget(self._pipeline)
         lv.addWidget(pipe)
 
@@ -831,8 +839,36 @@ class CalibrationTab(QtWidgets.QWidget):
         # ── Multi-panel ──
         grp_panel = QtWidgets.QGroupBox("Multi-panel detector")
         grp_panel.setCheckable(True); grp_panel.setChecked(False)
-        grp_panel.setToolTip("Refine per-module rigid shifts for tiled detectors (px).")
+        grp_panel.setToolTip(
+            "Tiled detector (Pilatus, EIGER): the module grid, and per-module "
+            "shifts refined on top of the global geometry. Runs the "
+            "'Multi-panel (tiled detector)' pipeline (One-shot switches to it "
+            "while this is ticked). Module gaps are masked automatically.")
         pv = QtWidgets.QVBoxLayout(grp_panel); pv.setContentsMargins(8, 6, 8, 6); pv.setSpacing(5)
+        preset_row = QtWidgets.QHBoxLayout(); preset_row.setSpacing(6)
+        preset_row.addWidget(S.LabelRight("detector:"))
+        self._panel_preset = _NoScrollComboBox()
+        self._panel_preset.addItem("Custom")
+        for _name in TILED_DETECTOR_PRESETS:
+            self._panel_preset.addItem(_name)
+        self._panel_preset.setToolTip(
+            "Known module grids. Picked automatically when a loaded frame's "
+            "size and empty module gaps match one; editing a number below "
+            "switches back to Custom.")
+        preset_row.addWidget(self._panel_preset)
+        preset_row.addStretch(1)
+        pv.addLayout(preset_row)
+        # The module grid must cover the (transformed) image exactly: the
+        # gap mask is built from it and the run refuses a grid larger than
+        # the frame. Said here, beside the controls that fix it.
+        self._panel_size_note = QtWidgets.QLabel("")
+        self._panel_size_note.setObjectName("panelSizeNote")
+        self._panel_size_note.setStyleSheet(
+            f"color:{S.WARN};font-size:10px" if hasattr(S, "WARN")
+            else "color:#e0a030;font-size:10px")
+        self._panel_size_note.setWordWrap(True)
+        self._panel_size_note.setVisible(False)
+        pv.addWidget(self._panel_size_note)
         self._pn_y = _NoScrollSpinBox(); self._pn_y.setRange(1, 1_000_000); self._pn_y.setValue(3)
         self._pn_z = _NoScrollSpinBox(); self._pn_z.setRange(1, 1_000_000); self._pn_z.setValue(8)
         self._ps_y = _NoScrollSpinBox(); self._ps_y.setRange(1, 1_000_000); self._ps_y.setValue(487)
@@ -857,8 +893,44 @@ class CalibrationTab(QtWidgets.QWidget):
             pf2.addWidget(w_z, r, 3)
         pf2.setColumnStretch(4, 1)
         pv.addLayout(pf2)
+        # Fit settings of the module stage (calib.run_tiled_panels).
+        self._panel_shift = _fspin(0.1, 50.0, 1, TILED_DEFAULT_SHIFT_PX, " px", step=0.5)
+        self._panel_shift.setToolTip(
+            "Largest module shift the fit may use (±, px). A module that ends "
+            "on this bound is flagged in the log: widen it then.")
+        self._panel_rot = _fspin(0.0, 5.0, 2, TILED_DEFAULT_ROT_DEG, "°", step=0.1)
+        self._panel_rot.setToolTip(
+            "Module in-plane rotation bound (±°); 0 = translations only (the "
+            "default: rotation changed nothing on held-out data for the 1-ID "
+            "Pilatus 2M).")
+        self._panel_rounds = _NoScrollSpinBox(); self._panel_rounds.setRange(1, 10)
+        self._panel_rounds.setValue(TILED_DEFAULT_ROUNDS)
+        self._panel_rounds.setToolTip(
+            "Rounds of [global geometry with modules held] → [module shifts "
+            "with globals held], before a final stage that refines both "
+            "together. The rounds are only its warm start: 1 and 3 gave the "
+            "same answer on the 1-ID Pilatus 2M.")
+        for w in (self._panel_shift, self._panel_rot):
+            w.setFixedWidth(88)       # room for the " px" / "°" suffix
+        self._panel_rounds.setFixedWidth(72)
+        pf3 = QtWidgets.QGridLayout(); pf3.setHorizontalSpacing(6); pf3.setVerticalSpacing(5)
+        pf3.setContentsMargins(0, 0, 0, 0)
+        pf3.addWidget(S.LabelRight("max shift ±"), 0, 0); pf3.addWidget(self._panel_shift, 0, 1)
+        pf3.addWidget(S.LabelRight("rounds:"), 0, 2); pf3.addWidget(self._panel_rounds, 0, 3)
+        pf3.addWidget(S.LabelRight("rotation ±"), 1, 0); pf3.addWidget(self._panel_rot, 1, 1)
+        pf3.setColumnStretch(4, 1)
+        pv.addLayout(pf3)
+        self._panel_preset.currentTextChanged.connect(self._apply_panel_preset)
+        for w in (self._pn_y, self._pn_z, self._ps_y, self._ps_z, self._pg_y, self._pg_z):
+            w.valueChanged.connect(self._sync_panel_preset_label)
+            w.valueChanged.connect(self._update_panel_size_note)
+        grp_panel.toggled.connect(self._on_panel_group_toggled)
         self._panel_grp = grp_panel
         S.collapse_when_unchecked(grp_panel)
+        # After collapse_when_unchecked, which shows EVERY child on ticking:
+        # the size note then decides for itself whether it is needed.
+        grp_panel.toggled.connect(self._update_panel_size_note)
+        self._sync_panel_preset_label()
         lv.addWidget(grp_panel)
 
         lv.addStretch(1)
@@ -1151,6 +1223,149 @@ class CalibrationTab(QtWidgets.QWidget):
         self._reset_threshold_defaults()
         self._show_calib_image(autorange=True)
         self._skip_blank_opening_frame()
+        self._detect_tiled_detector()
+        self._update_panel_size_note()
+
+    # ── Multi-panel (tiled detector) layout ──────────────────────
+
+    def _panel_layout_dict(self) -> dict:
+        return {"n_y": self._pn_y.value(), "n_z": self._pn_z.value(),
+                "sy": self._ps_y.value(), "sz": self._ps_z.value(),
+                "gap_y": self._pg_y.value(), "gap_z": self._pg_z.value()}
+
+    def _panel_layout_text(self) -> str:
+        d = self._panel_layout_dict()
+        name = self._panel_preset.currentText()
+        return (f"{name + ', ' if name != 'Custom' else ''}"
+                f"{d['n_y']} x {d['n_z']} modules (Y x Z) of "
+                f"{d['sy']} x {d['sz']} px, gaps {d['gap_y']} / {d['gap_z']} px")
+
+    def _apply_panel_preset(self, name: str):
+        lay = TILED_DETECTOR_PRESETS.get(name)
+        if not lay:
+            return
+        self._panel_preset_applying = True
+        try:
+            for w, k in ((self._pn_y, "n_y"), (self._pn_z, "n_z"),
+                         (self._ps_y, "sy"), (self._ps_z, "sz"),
+                         (self._pg_y, "gap_y"), (self._pg_z, "gap_z")):
+                w.setValue(int(lay[k]))
+        finally:
+            self._panel_preset_applying = False
+        self._update_panel_size_note()
+
+    def _sync_panel_preset_label(self, *_):
+        """A hand edit of the grid that no longer matches the named preset
+        shows "Custom" rather than a name that would now be wrong."""
+        if getattr(self, "_panel_preset_applying", False):
+            return
+        cur = self._panel_layout_dict()
+        # The name of whichever preset the grid now equals (a hand edit back
+        # to a known detector, or the startup values), else Custom.
+        name = next((n for n, lay in TILED_DETECTOR_PRESETS.items()
+                     if dict(lay) == cur), "Custom")
+        if name != self._panel_preset.currentText():
+            self._panel_preset.blockSignals(True)
+            self._panel_preset.setCurrentText(name)
+            self._panel_preset.blockSignals(False)
+
+    def _on_panel_group_toggled(self, on: bool):
+        """Ticking Multi-panel selects the tiled-detector pipeline (One-shot
+        would be rerouted to it anyway); unticking it leaves that pipeline,
+        which cannot run without a layout, for One-shot."""
+        idx_t = self._pipeline.findData("tiled_panels")
+        if on and self._pipeline.currentData() == "one_shot" and idx_t >= 0:
+            self._pipeline.setCurrentIndex(idx_t)
+        elif not on and self._pipeline.currentData() == "tiled_panels":
+            self._pipeline.setCurrentIndex(max(self._pipeline.findData("one_shot"), 0))
+        if on and not getattr(self, "_restoring_state", False):
+            self._select_closest_panel_preset()
+
+    def _layout_image_shape(self):
+        """``(NZ, NY)`` of the loaded frame as the fit sees it (Transforms
+        applied), or None with no image."""
+        if self._image is None or np.ndim(self._image) < 2:
+            return None
+        nz, ny = np.shape(self._image)[-2:]
+        shape = np.empty((nz, ny), dtype=bool)
+        codes = self._im_trans_codes()
+        return _apply_im_trans(shape, codes).shape if codes else (nz, ny)
+
+    def _select_closest_panel_preset(self):
+        """On ticking Multi-panel: keep a layout that already covers the image
+        exactly (a preset or a hand-made Custom grid), otherwise select the
+        known detector closest in size to it. The size note says when even
+        the closest one does not fit."""
+        from midas_gui.calib import closest_tiled_preset, panel_layout_extent
+        shape = self._layout_image_shape()
+        if shape is None:
+            return
+        nz, ny = shape
+        if panel_layout_extent(self._panel_layout_dict()) == (ny, nz):
+            return
+        name, _exact = closest_tiled_preset(shape)
+        if name and name != self._panel_preset.currentText():
+            self._panel_preset.setCurrentText(name)     # applies via the signal
+        elif name:
+            self._apply_panel_preset(name)
+
+    def _update_panel_size_note(self, *_):
+        """Orange note under the detector selector when the module grid and
+        the loaded (transformed) image differ in size; hidden otherwise."""
+        note = getattr(self, "_panel_size_note", None)
+        if note is None:
+            return
+        shape = self._layout_image_shape()
+        if not self._panel_grp.isChecked() or shape is None:
+            note.setVisible(False)
+            return
+        from midas_gui.calib import panel_layout_extent
+        nz, ny = shape
+        ey, ez = panel_layout_extent(self._panel_layout_dict())
+        if (ey, ez) == (ny, nz):
+            note.setVisible(False)
+            return
+        how = ("larger than the image — the run will refuse it"
+               if ey > ny or ez > nz else "smaller than the image")
+        if (ey, ez) == (nz, ny):
+            hint = " It matches with Y and Z swapped: check the Transpose box."
+        else:
+            hint = (" Pick the matching detector, correct the numbers, or "
+                    "check the image Transforms.")
+        note.setText(f"\u26a0 Module grid spans {ey} \u00d7 {ez} px (Y \u00d7 Z) "
+                     f"but the image is {ny} \u00d7 {nz} px: {how}.{hint}")
+        note.setVisible(True)
+
+    def _detect_tiled_detector(self):
+        """Once per loaded file: if the frame is from a known tiled detector
+        (size matches a module grid AND the gaps carry no signal), fill the
+        Multi-panel layout and tick it. Not while a project is restoring, so
+        a saved choice is never overridden."""
+        if getattr(self, "_restoring_state", False) or self._image is None:
+            return
+        path = self._loader.data_path()
+        if not path or path == getattr(self, "_tiled_detect_path", None):
+            return
+        self._tiled_detect_path = path
+        from midas_gui.calib import detect_tiled_layout
+        img = self._image
+        codes = self._im_trans_codes()
+        if codes:
+            img = _apply_im_trans(img, codes)
+        try:
+            name = detect_tiled_layout(img)
+        except Exception:
+            name = None
+        if not name:
+            return
+        self._panel_preset.setCurrentText(name)
+        self._apply_panel_preset(name)
+        if not self._panel_grp.isChecked():
+            self._panel_grp.setChecked(True)
+        self._log.append(
+            f"Detected a {name} frame (module gaps empty): Multi-panel layout "
+            f"set and the 'Multi-panel (tiled detector)' pipeline selected. "
+            f"Untick 'Multi-panel detector' to calibrate it as one panel.")
 
     def _skip_blank_opening_frame(self):
         """Step off a blank opening frame, once, when a file is first loaded.
@@ -2263,6 +2478,7 @@ class CalibrationTab(QtWidgets.QWidget):
         transformed here, picks land in transformed-pixel space automatically."""
         if self._image is not None:
             self._show_calib_image(autorange=False)
+        self._update_panel_size_note()
         # The composite mask deliberately remains in raw detector space for
         # the backend.  Its display copy therefore has to be rebuilt whenever
         # the preview's transform changes, including while the overlay is on.
@@ -2856,12 +3072,20 @@ class CalibrationTab(QtWidgets.QWidget):
         manual = self._manual_seed_kwargs()   # sparse: only ticked parameters
         if manual:
             cfg["manual_seed"] = manual
+        if mode == "tiled_panels" and not self._panel_grp.isChecked():
+            self._panel_grp.setChecked(True)
+            self._log.append("Multi-panel layout ticked for the tiled-detector "
+                             "pipeline: " + self._panel_layout_text())
         if self._panel_grp.isChecked():
-            cfg["panel_layout"] = {
-                "n_y": self._pn_y.value(), "n_z": self._pn_z.value(),
-                "sy": self._ps_y.value(), "sz": self._ps_z.value(),
-                "gap_y": self._pg_y.value(), "gap_z": self._pg_z.value(),
-            }
+            cfg["panel_layout"] = self._panel_layout_dict()
+            cfg["panel_shift_px"] = self._panel_shift.value()
+            cfg["panel_rot_deg"] = self._panel_rot.value()
+            cfg["panel_rounds"] = self._panel_rounds.value()
+            self._log.append("Multi-panel: " + self._panel_layout_text()
+                             + f"; module shift ±{cfg['panel_shift_px']:g} px, "
+                             + (f"rotation ±{cfg['panel_rot_deg']:g}°, "
+                                if cfg["panel_rot_deg"] > 0 else "no rotation, ")
+                             + f"{cfg['panel_rounds']} round(s)")
 
         if manual and any(k in manual for k in ("tx", "ty", "tz")):
             from midas_gui.calib import tilt_seed_effective
@@ -3066,6 +3290,15 @@ class CalibrationTab(QtWidgets.QWidget):
         self._save_ps_btn.setEnabled(True)
         self._log.append(f"Done — Lsd={result.Lsd/1000:.3f} mm"
                          + (f"  strain={s:.0f} µε" if s else ""))
+        tiled = getattr(result, "_tiled_summary", "")
+        if tiled:
+            self._log.append(tiled)
+            for rec in getattr(result, "iter_history", None) or []:
+                if "stage" in rec:
+                    extra = (f"Lsd={rec['Lsd'] / 1000:.4f} mm" if "Lsd" in rec
+                             else f"shift rms={rec.get('shift_rms_px', 0):.3f} px")
+                    self._log.append(f"  round {rec['round']} {rec['stage']:<7s} "
+                                     f"strain={rec['strain_uE']:.1f} µε  {extra}")
         # Bayesian: report per-parameter σ if present
         lap = getattr(result, "_laplace_sigma", None)
         if lap:
@@ -3448,6 +3681,10 @@ class CalibrationTab(QtWidgets.QWidget):
                 import traceback
                 self._log.append(f"Panel shifts save error (kept existing "
                                   f"panel_shifts_path):\n{traceback.format_exc()}")
+        # Same sidecar convention for the residual map; a stale or rejected
+        # path is not written at all (helpers.geometry_fields_from_file reads
+        # this key back and resolves it beside the JSON if the folder moves).
+        d["residual_corr_bin_path"] = self._residual_map_beside(path)
         Path(path).write_text(json.dumps(d, indent=2, default=str))
         self._log.append(f"Saved: {path}")
         if not self._agent_mode:
@@ -3465,6 +3702,31 @@ class CalibrationTab(QtWidgets.QWidget):
         if not out_path:
             QtWidgets.QMessageBox.warning(self, "No output", "Please specify an output file."); return
         self._save_paramstest_to(out_path, dlg.template_path())
+
+    def _residual_map_beside(self, out_path) -> Optional[str]:
+        """The result's residual-correction map, copied beside a saved
+        geometry file as ``<stem>_residual_corr.bin``; None when the result
+        has no map. A fresh result carries a path only for a map the fit KEPT
+        (``calib._confirm_residual_bin``); a reopened one carries the
+        project's resolved copy. The original lives in the working
+        directory's scratch folder, which the user is told they may delete
+        at any time, and midas_integrate_v2 treats an unreadable map as
+        fatal, so a saved file must not point there."""
+        rcm = getattr(self._result, "residual_corr_bin_path", None)
+        if not rcm or not Path(str(rcm)).is_file():
+            return None
+        try:
+            import shutil
+            dst = Path(out_path).with_name(Path(out_path).stem + "_residual_corr.bin")
+            if Path(rcm).resolve() != dst.resolve():
+                shutil.copyfile(rcm, dst)
+            return str(dst)
+        except OSError as e:
+            self._log.append(
+                f"[calibrate] Warning: couldn't copy the residual map beside "
+                f"{Path(out_path).name} ({e}); pointing at the scratch copy "
+                f"instead, which won't survive deleting {SCRATCH_DIRNAME}/.")
+            return str(rcm)
 
     def _save_paramstest_to(self, out_path, tmpl_path=None) -> None:
         """Actual ``paramstest.txt`` save, factored out of ``_save_paramstest``
@@ -3487,7 +3749,6 @@ class CalibrationTab(QtWidgets.QWidget):
             vals = g if isinstance(g, (list, tuple)) else [int(g)] * max(int(n) - 1, 0)
             return " ".join(str(int(v)) for v in vals)
 
-        panel_grid_lines = []
         panel_grid_extra = {}
         if panel_layout:
             n_y, n_z = int(panel_layout["n_y"]), int(panel_layout["n_z"])
@@ -3497,54 +3758,28 @@ class CalibrationTab(QtWidgets.QWidget):
                 "PanelGapsY": _gap_str(panel_layout.get("gap_y", 0), n_y),
                 "PanelGapsZ": _gap_str(panel_layout.get("gap_z", 0), n_z),
             }
-            panel_grid_lines = [f"{k} {v}" for k, v in panel_grid_extra.items()]
         try:
             if tmpl_path:
                 if not Path(tmpl_path).exists():
                     raise FileNotFoundError(f"Template not found: {tmpl_path}")
                 from midas_calibrate_v2.compat.to_v1 import ff_paramstest_from_auto_result
                 ff_paramstest_from_auto_result(self._result, tmpl_path, out_path)
-                # Append panel grid + PanelShiftsFile so downstream tools (the GUI's own
-                # spec builder, or midas_integrate_v2 standalone) know where each panel
-                # sits, not just its refined shift.
-                if panel_grid_lines:
-                    with open(out_path, "a") as _f:
-                        for line in panel_grid_lines:
-                            _f.write(line + "\n")
-                if ps_path:
-                    with open(out_path, "a") as _f:
-                        _f.write(f"PanelShiftsFile {ps_path}\n")
-                # Replace (not append to) any ImTransOpt the template carried.
-                set_paramstest_im_trans(out_path, getattr(self._result, "im_trans", None))
+                # Template's grid/shifts/residual-map lines replaced by the
+                # calibration's, sidecars copied beside (see the helper).
+                # It also replaces (not appends to) the template's ImTransOpt.
+                if panel_u and ps_path:
+                    from midas_calibrate_v2.compat.to_v1 import write_panel_shifts_file
+                    write_panel_shifts_file(panel_u, ps_path)
+                finish_template_paramstest(self._result, out_path,
+                                           panel_shifts_path=ps_path)
                 mode = "from template"
             else:
                 from midas_calibrate.params import CalibrationParams
                 from midas_gui.helpers import write_standalone_paramstest
                 result = self._result
                 extra = dict(panel_grid_extra)
-                rcm = getattr(result, "residual_corr_bin_path", None)
-                if rcm and getattr(result, "residual_corr_map", None) is not None:
-                    # Copy the map next to the paramstest and point at the
-                    # copy, for the same reason the panel shifts get a
-                    # <stem>_ sidecar above: the original lives in the
-                    # working directory's .midas_scratch/, which the user is
-                    # explicitly told they may delete at any time. A saved
-                    # instrument file that silently stops working the first
-                    # time someone tidies up is worse than no map at all —
-                    # midas_integrate_v2 treats an unreadable one as fatal.
-                    try:
-                        import shutil
-                        rcm_copy = Path(out_path).with_name(
-                            Path(out_path).stem + "_residual_corr.bin")
-                        if Path(rcm).resolve() != rcm_copy.resolve():
-                            shutil.copyfile(rcm, rcm_copy)
-                        rcm = str(rcm_copy)
-                    except OSError as e:
-                        self._log.append(
-                            f"[calibrate] Warning: couldn't copy the residual map "
-                            f"beside the paramstest ({e}); pointing at the scratch "
-                            f"copy instead, which won't survive deleting "
-                            f"{SCRATCH_DIRNAME}/.")
+                rcm = self._residual_map_beside(out_path)
+                if rcm:
                     extra["ResidualCorrectionMap"] = rcm
                 if ps_path:
                     extra["PanelShiftsFile"] = str(ps_path)
@@ -3628,6 +3863,11 @@ class CalibrationTab(QtWidgets.QWidget):
             "ps_z": self._ps_z,
             "pg_y": self._pg_y,
             "pg_z": self._pg_z,
+            "panel_grp": self._panel_grp,
+            "panel_preset": self._panel_preset,
+            "panel_shift": self._panel_shift,
+            "panel_rot": self._panel_rot,
+            "panel_rounds": self._panel_rounds,
             "show_rings_check": self._show_rings_check,
             "cal_r_bin": self._cal_r_bin,
             "cal_eta_bin": self._cal_eta_bin,

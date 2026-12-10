@@ -64,7 +64,45 @@ PIPELINES = [
     ("One-shot (default)",       "one_shot",   True),
     ("Frozen-point (fast/high-tilts)", "frozen_point", True),
     ("Frozen-point + One-shot", "frozen_point_one_shot", True),
+    # Tiled detectors (Pilatus, Eiger): global geometry, then per-module
+    # shifts with the globals frozen, alternated. Needs the Multi-panel
+    # layout. See calib.run_tiled_panels for why it is not four_stage.
+    ("Multi-panel (tiled detector)", "tiled_panels", True),
 ]
+
+#: Pipelines that are about ONE monolithic detector each and so make no sense
+#: on the Hydra page (four separately-calibrated GE panels, no module grid).
+SINGLE_DETECTOR_ONLY_PIPELINES = {"tiled_panels"}
+
+#: Defaults of the tiled-detector (multi-panel) calibration. Measured on the
+#: 1-ID-E Pilatus 2M CeO2 set (test_data/s1ide/pilatus_calib, 2026-12-10):
+#: fitted module shifts reach 0.49 px (rms 0.15), so +/-2 px never rails;
+#: module rotation changed nothing held-out and stays off. Alternating
+#: global/module rounds alone crept slowly (held-out CeO2 46 -> 37 -> 35 ue
+#: for 1/2/3 rounds); the final joint stage after them lands on the same
+#: point after 1 round as after 3 (CeO2 #11-20 32.1 ue, LaB6 54.8 ue vs
+#: 34.4 / 58.3 for 3 rounds without it) at half the run time, so 1 round.
+#: See .context/DECISIONS.md 2026-12-10.
+TILED_DEFAULT_SHIFT_PX = 2.0
+TILED_DEFAULT_ROT_DEG = 0.0
+TILED_DEFAULT_ROUNDS = 1
+
+#: Known tiled detectors: name -> module grid in the MIDAS frame
+#: (Y = image column, Z = image row; image shape is (NrPixelsZ, NrPixelsY)).
+#: n_y/n_z = modules along Y/Z, sy/sz = module size (px), gap_y/gap_z = gap
+#: between modules (px). Pilatus: 487 x 195 modules, gaps 7 (Y) / 17 (Z).
+#: EIGER / EIGER2: 1030 x 514 modules, gaps 10 (Y) / 37 (Z).
+TILED_DETECTOR_PRESETS = {
+    "Pilatus 300K":  dict(n_y=1, n_z=3,  sy=487,  sz=195, gap_y=7,  gap_z=17),
+    "Pilatus 300K-W": dict(n_y=3, n_z=1, sy=487,  sz=195, gap_y=7,  gap_z=17),
+    "Pilatus 1M":    dict(n_y=2, n_z=5,  sy=487,  sz=195, gap_y=7,  gap_z=17),
+    "Pilatus 2M":    dict(n_y=3, n_z=8,  sy=487,  sz=195, gap_y=7,  gap_z=17),
+    "Pilatus 6M":    dict(n_y=5, n_z=12, sy=487,  sz=195, gap_y=7,  gap_z=17),
+    "EIGER 1M":      dict(n_y=1, n_z=2,  sy=1030, sz=514, gap_y=10, gap_z=37),
+    "EIGER 4M":      dict(n_y=2, n_z=4,  sy=1030, sz=514, gap_y=10, gap_z=37),
+    "EIGER 9M":      dict(n_y=3, n_z=6,  sy=1030, sz=514, gap_y=10, gap_z=37),
+    "EIGER 16M":     dict(n_y=4, n_z=8,  sy=1030, sz=514, gap_y=10, gap_z=37),
+}
 
 
 def restored_pipeline_label(label):

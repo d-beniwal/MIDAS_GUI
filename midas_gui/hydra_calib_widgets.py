@@ -27,6 +27,7 @@ import pyqtgraph as pg
 from midas_gui.constants import DEFAULT_LSD_UM, DEFAULT_BC_Y, DEFAULT_BC_Z
 from midas_gui.helpers import (
     _fspin, im_trans_codes_from_checkboxes, geometry_fields_from_file,
+    copy_geometry_sidecars, finish_template_paramstest,
     link_im_trans_checkboxes, set_im_trans_codes, set_paramstest_im_trans,
     _predict_ring_radii, ring_xy_corrected, distortion_rho_d_um, paramstest_pairs,
     write_standalone_paramstest, apply_dict_to_widgets, rmax_corner_px,
@@ -695,6 +696,7 @@ class HydraCalibPanelCard(QtWidgets.QWidget):
         d = {k: v for k, v in vars(self.result).items()
              if not k.startswith("_") and not hasattr(v, "numpy")}
         d.pop("residual_corr_map", None); d.pop("iter_history", None)
+        d.update(copy_geometry_sidecars(self.result, path))
         Path(path).write_text(json.dumps(d, indent=2, default=str))
 
     def _save_json(self):
@@ -720,10 +722,11 @@ class HydraCalibPanelCard(QtWidgets.QWidget):
                 raise FileNotFoundError(f"Template not found: {tmpl_path}")
             from midas_calibrate_v2.compat.to_v1 import ff_paramstest_from_auto_result
             ff_paramstest_from_auto_result(self.result, tmpl_path, out_path)
-            # Replace (not append to) any ImTransOpt the template carried.
-            set_paramstest_im_trans(out_path, getattr(self.result, "im_trans", None))
+            # Calibration-owned keys (residual map, ImTransOpt) replace the
+            # template's, with the map copied beside the file.
+            finish_template_paramstest(self.result, out_path)
         else:
-            write_standalone_paramstest(self.result, out_path)
+            write_standalone_paramstest(self.result, out_path, copy_sidecars=True)
 
     def _save_paramstest(self):
         if not self.result:

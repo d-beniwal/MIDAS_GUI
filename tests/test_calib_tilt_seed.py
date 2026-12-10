@@ -32,7 +32,7 @@ def test_unknown_mode_is_conservative():
     assert tilt_seed_effective("something_new") is False
 
 
-def test_one_shot_with_a_panel_layout_routes_through_four_stage():
+def test_one_shot_with_a_panel_layout_routes_through_tiled_panels():
     assert tilt_seed_effective("one_shot", panel_layout=[{"p": 1}]) is True
 
 

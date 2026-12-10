@@ -155,6 +155,11 @@ def main(argv=None) -> int:
         # either a set or any other iterable via set(coeffs), so no
         # conversion is needed here beyond what json.loads already gave us.
 
+        # The tiled-detector pipeline hands the mask to the backend natively
+        # (masked pixels leave every cake cell) instead of relying on the
+        # zeroing above, which leaves zeros that dilute the cells they touch.
+        if mask is not None:
+            cfg["_mask"] = np.asarray(mask)
         raw = calib.run_pipeline(mode, image, dark, cfg)
         NY, NZ = calib.effective_pixel_counts(image, cfg.get("im_trans", ()))
         result = calib.normalize_result(

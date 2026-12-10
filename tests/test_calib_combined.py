@@ -82,7 +82,8 @@ def test_nonconverged_frozen_point_does_not_start_oneshot(monkeypatch):
 
 
 def test_selectable_pipelines_and_legacy_state():
-    assert [p[1] for p in PIPELINES] == ["one_shot", "frozen_point", "frozen_point_one_shot"]
+    assert [p[1] for p in PIPELINES] == ["one_shot", "frozen_point", "frozen_point_one_shot",
+                                        "tiled_panels"]
     assert restored_pipeline_label("Frozen-point (high-tilt)") == PIPELINES[1][0]
     assert restored_pipeline_label("Four-stage (patchy det.)") == PIPELINES[0][0]
     assert restored_pipeline_label(PIPELINES[2][0]) == PIPELINES[2][0]

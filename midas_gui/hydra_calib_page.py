@@ -34,7 +34,7 @@ import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from midas_gui.constants import (
-    CALIBRANTS, PIPELINES, DEFAULT_PIPELINE, restored_pipeline_label, DEFAULT_WAVELENGTH, HYDRA_DEFAULT_PIXEL_UM,
+    CALIBRANTS, PIPELINES, SINGLE_DETECTOR_ONLY_PIPELINES, DEFAULT_PIPELINE, restored_pipeline_label, DEFAULT_WAVELENGTH, HYDRA_DEFAULT_PIXEL_UM,
     DISTORTION_NAMES)
 from midas_gui.helpers import (
     _fspin, _NoScrollSpinBox, _NoScrollComboBox, make_kedge_label, make_pixel_label,
@@ -345,6 +345,8 @@ class HydraCalibrationPage(QtWidgets.QWidget):
         pipe = S.make_card("Pipeline")
         self._pipeline = _NoScrollComboBox()
         for label, key, enabled in PIPELINES:
+            if key in SINGLE_DETECTOR_ONLY_PIPELINES:
+                continue   # a Hydra panel is one monolithic GE, no module grid
             self._pipeline.addItem(label, key)
             if not enabled:
                 self._pipeline.model().item(self._pipeline.count() - 1).setEnabled(False)

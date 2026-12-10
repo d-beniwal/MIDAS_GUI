@@ -25,7 +25,7 @@ import os
 import re
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
+from typing import Optional, Tuple
 
 import numpy as np
 
@@ -295,6 +295,12 @@ def limit_recentre_rounds(mode: str, n_iter: int) -> Optional[int]:
         return None
     if mode == "one_shot":
         return max(1, int(n_iter or 1))
+    if mode == "tiled_panels":
+        # The global windows are re-centred in every stage that frees the
+        # globals: one per round plus the final joint stage (the module
+        # stages hold the globals fixed).
+        from midas_gui.constants import TILED_DEFAULT_ROUNDS
+        return max(1, int(n_iter or 1)) * (TILED_DEFAULT_ROUNDS + 1)
     if mode == "four_stage":
         from midas_calibrate_v2.pipelines import autocalibrate_four_stage as f
         return (_sig_default(f, "n_iter_stage1", 2)
@@ -386,9 +392,25 @@ def build_v1_params(seed, *, wavelength, pxY, pxZ, calibrant, NY, NZ,
 _PANEL_KEYS = ("panel_delta_yz", "panel_delta_theta", "panel_delta_lsd", "panel_delta_p2")
 
 
-def _extract_panel_unpacked(unpacked: dict) -> dict:
-    """Pull panel delta tensors out of an unpacked dict (empty if none present)."""
-    return {k: v for k, v in unpacked.items() if k in _PANEL_KEYS}
+def _extract_panel_unpacked(unpacked: dict, fix_panel_id: int = 0) -> dict:
+    """Pull panel delta tensors out of an unpacked dict (empty if none present),
+    with the calibration's gauge applied.
+
+    The calibration forward model zeroes the reference panel's deltas
+    (``fix_panel_id``) whatever the stored value is, but the integrator applies
+    every row of a PanelShiftsFile as written (``midas_integrate_v2`` passes
+    ``fix_panel_id=-1``). A gauge penalty (the expansion constraint) can move
+    the stored reference row, so it is zeroed here: what reaches disk is what
+    the fit actually used."""
+    out = {k: v for k, v in unpacked.items() if k in _PANEL_KEYS}
+    if out and fix_panel_id is not None and int(fix_panel_id) >= 0:
+        k0 = int(fix_panel_id)
+        for name, val in list(out.items()):
+            if hasattr(val, "clone") and val.ndim >= 1 and val.shape[0] > k0:
+                val = val.detach().clone()
+                val[k0] = 0
+                out[name] = val
+    return out
 
 
 def _auto_result_from_unpacked(u: dict, *, NY, NZ, pxY, pxZ, wavelength,
@@ -459,6 +481,42 @@ def _attach_panel_result(result, panel_u: dict, panel_layout: Optional[dict],
     result.panel_shifts_path = str(path)
 
 
+def tiled_panel_summary(panel_u: dict, panel_layout: Optional[dict],
+                        settings: Optional[dict] = None) -> str:
+    """Human-readable table of the fitted module shifts (for the log).
+
+    Flags modules at the shift bound (the bound, not the data, set them) and
+    modules left exactly at zero (no ring reached them, e.g. under the beam
+    stop, or the reference module)."""
+    if not panel_u or "panel_delta_yz" not in panel_u or not panel_layout:
+        return ""
+    dyz = np.asarray(panel_u["panel_delta_yz"].detach().cpu()
+                     if hasattr(panel_u["panel_delta_yz"], "detach")
+                     else panel_u["panel_delta_yz"], dtype=float)
+    dth = panel_u.get("panel_delta_theta")
+    dth = (np.asarray(dth.detach().cpu() if hasattr(dth, "detach") else dth,
+                      dtype=float) if dth is not None else np.zeros(len(dyz)))
+    n_z = int(panel_layout["n_z"])
+    bound = float((settings or {}).get("shift_px", 0) or 0)
+    lines = ["Module shifts (px; module id = iy*%d + iz, module 0 is the "
+             "reference):" % n_z,
+             "   id  iy  iz       dY       dZ" + ("    dθ(°)" if np.any(dth) else "")]
+    railed, untouched = [], []
+    for k, (dy, dz) in enumerate(dyz):
+        flag = ""
+        if bound > 0 and max(abs(dy), abs(dz)) >= 0.98 * bound:
+            flag = "  ← at bound"; railed.append(k)
+        elif k > 0 and dy == 0.0 and dz == 0.0:
+            flag = "  (no fits)"; untouched.append(k)
+        lines.append(f"  {k:3d}  {k // n_z:2d}  {k % n_z:2d}  {dy:+7.3f}  {dz:+7.3f}"
+                     + (f"  {dth[k]:+7.4f}" if np.any(dth) else "") + flag)
+    rms = float(np.sqrt(np.mean(dyz ** 2)))
+    lines.append(f"rms {rms:.3f} px, max |shift| {float(np.abs(dyz).max()):.3f} px"
+                 + (f"; {len(railed)} at the ±{bound:g} px bound (widen it)" if railed else "")
+                 + (f"; {len(untouched)} without fits kept at 0" if untouched else ""))
+    return "\n".join(lines)
+
+
 def _confirm_residual_bin(result):
     """Null out ``residual_corr_bin_path`` when it names a file nothing wrote.
 
@@ -483,9 +541,20 @@ def _confirm_residual_bin(result):
     bad path is already recorded. Clearing it here fixes it at the source, for
     every branch below, and is idempotent for the reroute branch that already
     confirms its own path.
+
+    A map that WAS written can still have been rejected:
+    ``single.autocalibrate`` saves the .bin before it measures whether the map
+    lowers the strain, and on "residual map did not help ... discarding it"
+    returns ``residual_corr_map=None`` with the file left on disk (and
+    ``calibrate()`` passes its ``bin_path`` through regardless). Keeping that
+    path would apply a map the fit rejected to every integration, JSON save,
+    project snapshot and reloaded geometry file, so a fresh result with no
+    kept map carries no path either.
     """
     p = getattr(result, "residual_corr_bin_path", None)
-    if p and not os.path.isfile(str(p)):
+    rejected = (hasattr(result, "residual_corr_map")
+                and getattr(result, "residual_corr_map") is None)
+    if p and (rejected or not os.path.isfile(str(p))):
         try:
             result.residual_corr_bin_path = None
         except AttributeError:      # frozen/slotted result — nothing to fix up
@@ -530,6 +599,31 @@ def _normalize_result_impl(raw, mode: str, *, NY, NZ, pxY, pxZ, wavelength,
         result._frozen_point_converged = raw.frozen_point.converged
         result._frozen_point_n_iter = raw.frozen_point.n_iter
         result._one_shot_seed = dict(raw.seed, wavelength_A=raw.wavelength)
+        return result
+    if getattr(raw, "_tiled_trace", None) is not None:
+        # run_tiled_panels, reached from "tiled_panels" or One-shot with a
+        # module layout ticked.
+        strain = getattr(raw, "post_residual_strain_uE", None)
+        if strain is None and getattr(raw, "history", None):
+            strain = min(h.mean_strain_uE for h in raw.history)
+        result = _auto_result_from_unpacked(
+            raw.unpacked, NY=NY, NZ=NZ, pxY=pxY, pxZ=pxZ,
+            wavelength=wavelength, strain=strain,
+            residual_map=getattr(raw, "residual_corr_map", None),
+            residual_bin_path=getattr(raw, "_residual_bin_path", None))
+        result.im_trans = tuple(getattr(raw, "_im_trans", ()) or ())
+        fix_id = int(getattr(raw.spec, "fix_panel_id", 0) or 0)
+        panel_u = _extract_panel_unpacked(raw.unpacked, fix_id)
+        if panel_u:
+            result._panel_unpacked = panel_u
+            _attach_panel_result(result, panel_u, panel_layout, scratch, stem)
+        result.iter_history = [
+            {"stage": st, "round": k, "strain_uE": v, ("Lsd" if st in ("globals", "joint")
+                                                        else "shift_rms_px"): x}
+            for st, k, v, x in raw._tiled_trace]
+        result._tiled_settings = dict(raw._tiled_settings)
+        result._tiled_summary = tiled_panel_summary(panel_u, panel_layout,
+                                                    raw._tiled_settings)
         return result
     # one_shot+panel_layout was re-routed through four_stage to expose unpacked
     if mode == "one_shot" and hasattr(raw, "stage2"):
@@ -679,7 +773,8 @@ def tilt_seed_effective(mode: str, *, panel_layout=None, refine: Optional[dict] 
       genuinely used here, unlike ``first_time``, even though tx itself
       never moves.
     """
-    if mode in ("four_stage", "bayesian", "joint", "frozen_point", "frozen_point_one_shot"):
+    if mode in ("four_stage", "bayesian", "joint", "frozen_point",
+                "frozen_point_one_shot", "tiled_panels"):
         return True
     if mode == "first_time":
         return False
@@ -794,29 +889,19 @@ def run_pipeline(mode: str, image: np.ndarray, dark, cfg: dict):
         return SimpleNamespace(frozen_point=frozen, one_shot=final,
                                wavelength=next_cfg["wavelength"], seed=seed)
 
+    if mode == "tiled_panels":
+        return run_tiled_panels(image, dark, cfg)
+
     if mode == "one_shot":
         if panel_layout is not None:
-            # calibrate() runs panel refinement internally but drops panel_delta_*
-            # before returning AutoCalibrationResult.  Route through
-            # autocalibrate_four_stage instead so stage2.unpacked retains the
-            # refined panel shifts; normalize_result detects the FourStageResult
-            # via its .stage2 attribute and handles it correctly.
-            img, dk, pNY, pNZ = _prep_transformed(image, dark, im_trans)
-            seed = _resolve_seed(manual, img, wavelength, pxY, calibrant)
-            if seed is None:
-                raise RuntimeError(
-                    "Auto-seed failed for panel calibration (one_shot). "
-                    "Enable manual seed (Pick BC / Pick Ring + Lsd) and retry.")
-            v1 = build_v1_params(
-                seed, wavelength=wavelength, pxY=pxY, pxZ=pxZ, calibrant=calibrant,
-                NY=pNY, NZ=pNZ, refine=refine, n_iter=n_iter, device=device,
-                tols=tols)
-            from midas_calibrate_v2.pipelines import autocalibrate_four_stage
-            return autocalibrate_four_stage(
-                v1, img, dark=dk, device=device, panel_layout=panel_layout,
-                spec=_with_ring_exclusions(
-                    _panel_spec(v1, panel_layout), v1, rings_excl),
-                verbose=True)
+            # A module layout means a tiled detector, and there is exactly one
+            # route that calibrates one correctly (see run_tiled_panels). This
+            # used to go through autocalibrate_four_stage with +/-3 px /
+            # +/-1 deg shifts, which on the 1-ID-E Pilatus 2M gave 814-846 ue
+            # held-out and Lsd 0.3 mm off (DECISIONS 2026-12-10).
+            print("[calib] note: Multi-panel is ticked, so One-shot runs the "
+                  "Multi-panel (tiled detector) pipeline.", flush=True)
+            return run_tiled_panels(image, dark, cfg)
 
         # Three things calibrate() structurally cannot express, all fixed the
         # same way: route through the lower-level single-pass routine that
@@ -1091,6 +1176,249 @@ def run_pipeline(mode: str, image: np.ndarray, dark, cfg: dict):
     raise ValueError(f"Unknown pipeline mode: {mode}")
 
 
+def _transform_mask(mask, im_trans):
+    """``mask`` (raw orientation) brought into the ``im_trans`` frame."""
+    if mask is None:
+        return None
+    m = np.asarray(mask) != 0
+    if im_trans:
+        from midas_calibrate_v2.io.transforms import apply_im_trans
+        m = np.asarray(apply_im_trans(m.astype(np.uint8), None, None, im_trans)[0]) != 0
+    return m
+
+
+def tiled_peak_width_um(px_um: float, shift_px: float) -> float:
+    """E-step radial window (full width, um) for a tiled-detector fit: the
+    ring core (+/-2.5 px) plus the module-shift bound on each side, never
+    below the backend's 800 um. 1548 um for a Pilatus at +/-2 px."""
+    return max(800.0, 2.0 * (float(shift_px) + 2.5) * float(px_um))
+
+
+def run_tiled_panels(image: np.ndarray, dark, cfg: dict):
+    """Calibrate a tiled detector (Pilatus, EIGER): global geometry, then
+    per-module rigid shifts, alternated for ``panel_rounds`` rounds, then
+    (``panel_joint``, default on) one stage refining both together.
+
+    Every round is two locked stages through
+    ``midas_calibrate_v2.pipelines.single.autocalibrate``:
+
+    1. **globals** (Lsd, BC, tilts, distortion as ticked) with the module
+       shifts held at their current values (zero in round 1);
+    2. **modules** (``panel_delta_yz`` per module, +/-``panel_shift_px``;
+       ``panel_delta_theta`` only if ``panel_rot_deg`` > 0) with every global
+       frozen.
+
+    This is ``calibrate(panel_mode="shift")``'s scheme (the C
+    AutoCalibrateZarr's locked panel stage), which ``calibrate()`` runs once
+    and then discards the shifts; here they are kept and the two stages are
+    alternated as a warm start for the final joint stage (alternation
+    alone creeps where tilt and the module field trade off). Why not
+    ``autocalibrate_four_stage``, the manual's recipe:
+    its E-step (``single_pv._bake_fits_to_dataset``) un-shifts the fitted
+    points by the CURRENT module shifts although the cake it fitted was built
+    without them (``midas_calibrate.estep.integrate_cake`` takes no panel
+    information), so every outer iteration fits the module offsets again on
+    top of the previous ones. On the 1-ID-E Pilatus 2M CeO2 set that route
+    made held-out strain worse than no panels at all (99-178 ue vs 93-104),
+    and the GUI's earlier +/-3 px / +/-1 deg four_stage route gave 814-846 ue
+    with Lsd 0.3 mm off; this one gives 32 ue (CeO2, other frames) and 55 ue
+    (LaB6). ``single.autocalibrate`` bakes fit points without any panel
+    inverse, which is the correct construction for a panel-unaware cake.
+
+    The module gaps (from the layout) and the user mask are passed to the
+    backend as a real mask (excluded from every cake cell), not zeroed.
+
+    cfg: as :func:`run_pipeline`, plus ``panel_layout`` (required),
+    ``panel_shift_px``, ``panel_rot_deg``, ``panel_rounds``, ``panel_joint`` and the private
+    ``_mask`` array (raw orientation) set by ``calib_cli``.
+    """
+    from midas_gui.constants import (
+        TILED_DEFAULT_SHIFT_PX, TILED_DEFAULT_ROT_DEG, TILED_DEFAULT_ROUNDS)
+    layout_cfg = cfg.get("panel_layout")
+    if not layout_cfg:
+        raise RuntimeError(
+            "The Multi-panel (tiled detector) pipeline needs the module layout: "
+            "tick 'Multi-panel detector' and set panels / size / gap (or pick a "
+            "detector preset).")
+    wavelength = cfg["wavelength"]
+    pxY, pxZ = cfg["pxY"], cfg.get("pxZ")
+    calibrant = cfg["calibrant"]
+    refine = cfg.get("refine", {})
+    n_iter = int(cfg.get("n_iter", 4))
+    lm_iter = int(cfg.get("lm_max_iter", 200))
+    device = cfg.get("device", "cpu")
+    im_trans = tuple(cfg.get("im_trans", ()))
+    tols = cfg.get("tols")
+    rings_excl = sorted({int(r) for r in (cfg.get("rings_to_exclude") or ())})
+    shift_px = float(cfg.get("panel_shift_px", TILED_DEFAULT_SHIFT_PX))
+    rot_deg = float(cfg.get("panel_rot_deg", TILED_DEFAULT_ROT_DEG))
+    rounds = max(1, int(cfg.get("panel_rounds", TILED_DEFAULT_ROUNDS)))
+    joint = bool(cfg.get("panel_joint", True))
+
+    img, dk, NY, NZ = _prep_transformed(image, dark, im_trans)
+    layout = _build_panel_layout(layout_cfg)
+    n_panels = layout.n_panels()
+    gaps = panel_gap_mask(layout_cfg, img.shape)
+    user_mask = _transform_mask(cfg.get("_mask"), im_trans)
+    mask = gaps | (user_mask if user_mask is not None else False)
+    # Sentinels (Pilatus -1/-2, EIGER 2^32-1) are also masked by the backend's
+    # E-step from the raw image/dark; listing the negative ones here too keeps
+    # them out of the seeder, which sees the dark-subtracted frame.
+    mask = mask | (np.asarray(img) < 0)
+    if dk is not None:
+        mask = mask | (np.asarray(dk) < 0)
+    print(f"[calib] tiled detector: {layout.n_panels_y} x {layout.n_panels_z} "
+          f"modules of {layout.panel_size_y} x {layout.panel_size_z} px; "
+          f"{int(gaps.sum())} gap px + {int(mask.sum() - gaps.sum())} other "
+          f"masked px; module shift +/-{shift_px:g} px, rotation "
+          f"{'+/-%g deg' % rot_deg if rot_deg > 0 else 'off'}, {rounds} round(s)",
+          flush=True)
+
+    clean = np.clip(np.asarray(img, dtype=np.float32)
+                    - (np.asarray(dk, dtype=np.float32) if dk is not None else 0.0),
+                    0, None)
+    clean[mask] = 0.0
+    seed = _resolve_seed(cfg.get("manual_seed"), clean, wavelength, pxY, calibrant)
+    if seed is None:
+        raise RuntimeError(
+            "Auto-seed failed for the tiled-detector calibration. Enable a manual "
+            "seed (Pick BC / Pick Ring + Lsd) and retry.")
+    v1 = build_v1_params(
+        seed, wavelength=wavelength, pxY=pxY, pxZ=pxZ, calibrant=calibrant,
+        NY=NY, NZ=NZ, refine=refine, n_iter=n_iter, device=device, tols=tols)
+    # The E-step measures each ring in a fixed radial window centred where the
+    # GLOBAL geometry puts it (the cake knows nothing of module shifts), with
+    # an intensity centroid over that window. A module that sits d px off
+    # moves its ring d px inside the window, the peak is truncated and the
+    # centroid is pulled back toward the prediction: on a synthetic Pilatus-
+    # like render with the default 800 um (+/-2.3 px at 172 um) window, the
+    # TRUE parameters scored 518 ue; at +/-4.7 px they scored 69 ue. So the
+    # window must hold the ring plus the largest shift the fit may use.
+    width_um = cfg.get("panel_peak_width_um") or tiled_peak_width_um(pxY, shift_px)
+    v1.Width = max(float(v1.Width), float(width_um))
+    print(f"[calib] E-step radial window {v1.Width:.0f} um "
+          f"(+/-{0.5 * v1.Width / pxY:.1f} px)", flush=True)
+
+    import torch
+    from midas_calibrate_v2.compat.from_v1 import (
+        spec_from_v1_params, add_panel_parameters)
+    from midas_calibrate_v2.pipelines.single import autocalibrate
+
+    def _spec(unpacked, shifts, theta, *, globals_free, panels_free=None):
+        if panels_free is None:
+            panels_free = not globals_free
+        sp = spec_from_v1_params(v1)          # v1 holds the latest globals
+        for name, prm in sp.parameters.items():
+            if unpacked is not None and name in unpacked \
+                    and unpacked[name].numel() == 1:
+                prm.init = float(unpacked[name].detach().reshape(-1)[0])
+            if not globals_free:
+                prm.refined = False
+        add_panel_parameters(sp, n_panels, tol_shift_px=shift_px,
+                             tol_rot_deg=max(rot_deg, 0.0))
+        if shifts is not None:
+            sp.parameters["panel_delta_yz"].init = shifts.clone()
+        if theta is not None:
+            sp.parameters["panel_delta_theta"].init = theta.clone()
+        if not panels_free:
+            sp.parameters["panel_delta_yz"].refined = False
+            sp.parameters["panel_delta_theta"].refined = False
+        elif rot_deg <= 0:
+            sp.parameters["panel_delta_theta"].refined = False
+        return _with_ring_exclusions(sp, v1, rings_excl)
+
+    def _best(res):
+        return min((h.mean_strain_uE for h in res.history), default=float("nan"))
+
+    build_rc = bool(cfg.get("build_residual_corr", True))
+    bin_path = (str(Path(cfg["scratch_dir"]) / "residual_corr.bin")
+                if build_rc and cfg.get("scratch_dir") else None)
+    common = dict(dark=dk, mask=mask, n_iter=n_iter, lm_max_iter=lm_iter,
+                  device=device, verbose=True)
+    trace = []
+    print("[calib] round 1/%d: global geometry (no module shifts)" % rounds,
+          flush=True)
+    cur = autocalibrate(v1, img, spec=_with_ring_exclusions(None, v1, rings_excl),
+                        build_residual_corr=False, **common)
+    trace.append(("globals", 1, _best(cur), float(cur.unpacked["Lsd"])))
+    shifts = theta = None
+    for k in range(1, rounds + 1):
+        if k > 1:
+            print(f"[calib] round {k}/{rounds}: global geometry (module shifts "
+                  f"held)", flush=True)
+            cur = autocalibrate(v1, img, spec=_spec(cur.unpacked, shifts, theta,
+                                                    globals_free=True),
+                                panel_layout=layout, build_residual_corr=False,
+                                **common)
+            trace.append(("globals", k, _best(cur), float(cur.unpacked["Lsd"])))
+        last = k == rounds and not joint
+        print(f"[calib] round {k}/{rounds}: module shifts (globals held)",
+              flush=True)
+        cur = autocalibrate(v1, img, spec=_spec(cur.unpacked, shifts, theta,
+                                                globals_free=False),
+                            panel_layout=layout,
+                            build_residual_corr=build_rc and last,
+                            residual_corr_path=bin_path if last else None,
+                            **common)
+        shifts = cur.unpacked["panel_delta_yz"].detach().clone()
+        theta = cur.unpacked["panel_delta_theta"].detach().clone()
+        trace.append(("modules", k, _best(cur),
+                      float(shifts.pow(2).mean().sqrt())))
+        print(f"[calib]   round {k}: strain {trace[-1][2]:.1f} ue, module shift "
+              f"rms {trace[-1][3]:.3f} px", flush=True)
+    if joint:
+        # Alternation converges slowly where the tilts and the module field
+        # trade off (each locked stage absorbs part of the other's error): on
+        # a synthetic 3x4 render 10 rounds still left ty at -0.07 deg vs the
+        # true +0.08. One final stage that refines both together, started
+        # from the alternated values, lands on the truth (ty 0.076, Lsd
+        # +45 ppm). Module 0 stays the gauge (fix_panel_id 0).
+        #
+        # midas_calibrate_v2's calibrate() warns that a joint stage
+        # "diverges" with a panel-unaware E-step (pipelines/auto.py, cold
+        # start, up to 5 DOF per panel). Here it starts from the alternated
+        # point with 2 DOF per panel and a window wide enough for the module
+        # offsets, and converged on real and synthetic data; still, if it
+        # ends worse than the alternation, the alternation result is kept.
+        print("[calib] final: global geometry + module shifts together",
+              flush=True)
+        alt, alt_shifts, alt_theta = cur, shifts, theta
+        cur = autocalibrate(v1, img, spec=_spec(alt.unpacked, shifts, theta,
+                                                globals_free=True,
+                                                panels_free=True),
+                            panel_layout=layout,
+                            build_residual_corr=build_rc,
+                            residual_corr_path=bin_path, **common)
+        shifts = cur.unpacked["panel_delta_yz"].detach().clone()
+        trace.append(("joint", rounds, _best(cur), float(cur.unpacked["Lsd"])))
+        print(f"[calib]   final: strain {trace[-1][2]:.1f} ue, Lsd "
+              f"{trace[-1][3]:.1f} um, module shift rms "
+              f"{float(shifts.pow(2).mean().sqrt()):.3f} px", flush=True)
+        if not trace[-1][2] <= _best(alt):
+            print(f"[calib]   the joint stage did not improve on the "
+                  f"alternation ({trace[-1][2]:.1f} vs {_best(alt):.1f} ue): "
+                  f"keeping the alternated geometry", flush=True)
+            trace.pop()
+            # Re-run the last module stage only to rebuild the residual map
+            # against the kept geometry (the joint stage overwrote it).
+            cur = autocalibrate(v1, img, spec=_spec(alt.unpacked, alt_shifts,
+                                                    alt_theta, globals_free=False),
+                                panel_layout=layout,
+                                build_residual_corr=build_rc,
+                                residual_corr_path=bin_path, **common)
+            if not build_rc:
+                cur = alt
+            joint = False
+    cur._residual_bin_path = (bin_path if bin_path and os.path.isfile(bin_path)
+                              else None)
+    cur._im_trans = im_trans
+    cur._tiled_trace = trace
+    cur._rho_d_um = float(v1.RhoD)
+    cur._tiled_settings = dict(shift_px=shift_px, rot_deg=rot_deg, rounds=rounds,
+                              joint=joint)
+    return cur
+
+
 def _seed_and_v1(image, wavelength, pxY, pxZ, calibrant, NY, NZ,
                  refine, n_iter, device, manual, tols=None):
     """Seed (manual or auto) → build_v1_params. Shared by advanced pipelines.
@@ -1108,6 +1436,14 @@ def _seed_and_v1(image, wavelength, pxY, pxZ, calibrant, NY, NZ,
         NY=NY, NZ=NZ, refine=refine, n_iter=n_iter, device=device, tols=tols)
 
 
+def _gap_arg(g):
+    """A layout gap as PanelLayout.regular takes it: an int (uniform) or a
+    per-gap tuple (a paramstest's ``PanelGapsY 7 7`` loads as a list)."""
+    if isinstance(g, (list, tuple)):
+        return tuple(int(v) for v in g)
+    return int(g or 0)
+
+
 def _build_panel_layout(cfg):
     """Build a PanelLayout.regular from a config dict, or None."""
     if not cfg:
@@ -1116,7 +1452,96 @@ def _build_panel_layout(cfg):
     return PanelLayout.regular(
         int(cfg["n_y"]), int(cfg["n_z"]),
         int(cfg["sy"]), int(cfg["sz"]),
-        gap_y=int(cfg.get("gap_y", 0)), gap_z=int(cfg.get("gap_z", 0)))
+        gap_y=_gap_arg(cfg.get("gap_y", 0)), gap_z=_gap_arg(cfg.get("gap_z", 0)))
+
+
+def _gaps(g, n):
+    g = _gap_arg(g)
+    return list(g) if isinstance(g, tuple) else [g] * max(int(n) - 1, 0)
+
+
+def panel_layout_extent(layout: dict) -> tuple:
+    """``(NY, NZ)`` pixels a module grid spans, gaps included."""
+    n_y, n_z = int(layout["n_y"]), int(layout["n_z"])
+    ny = n_y * int(layout["sy"]) + sum(_gaps(layout.get("gap_y", 0), n_y))
+    nz = n_z * int(layout["sz"]) + sum(_gaps(layout.get("gap_z", 0), n_z))
+    return ny, nz
+
+
+def panel_gap_mask(layout: dict, shape) -> np.ndarray:
+    """Boolean ``(NZ, NY)`` mask, True on pixels no module covers (the gaps).
+
+    ``shape`` is the image shape in the frame the layout describes, i.e. after
+    any ImTransOpt. Pixels beyond the grid's extent are masked too. Raises if
+    the grid is larger than the detector, which means the layout is wrong for
+    this image (or a transpose swapped Y and Z)."""
+    nz_img, ny_img = (int(v) for v in shape)
+    ny, nz = panel_layout_extent(layout)
+    if ny > ny_img or nz > nz_img:
+        raise ValueError(
+            f"Multi-panel layout spans {ny} x {nz} px (Y x Z) but the image is "
+            f"{ny_img} x {nz_img}. Check panels/size/gap, and whether a "
+            f"transpose swapped Y and Z.")
+    covered = np.zeros((nz_img, ny_img), dtype=bool)
+    n_y, n_z = int(layout["n_y"]), int(layout["n_z"])
+    sy, sz = int(layout["sy"]), int(layout["sz"])
+    gy, gz = _gaps(layout.get("gap_y", 0), n_y), _gaps(layout.get("gap_z", 0), n_z)
+    y0 = 0
+    for i in range(n_y):
+        z0 = 0
+        for j in range(n_z):
+            covered[z0:z0 + sz, y0:y0 + sy] = True
+            z0 += sz + (gz[j] if j < len(gz) else 0)
+        y0 += sy + (gy[i] if i < len(gy) else 0)
+    return ~covered
+
+
+def match_tiled_preset(shape) -> Optional[str]:
+    """Name of the known tiled detector whose module grid exactly fills an
+    image of ``shape`` (``(NZ, NY)``, after transforms), else None."""
+    from midas_gui.constants import TILED_DETECTOR_PRESETS
+    nz, ny = (int(v) for v in shape)
+    for name, lay in TILED_DETECTOR_PRESETS.items():
+        if panel_layout_extent(lay) == (ny, nz):
+            return name
+    return None
+
+
+def closest_tiled_preset(shape) -> Tuple[Optional[str], bool]:
+    """``(name, exact)``: the known tiled detector whose module grid is
+    closest in size to an image of ``shape`` (``(NZ, NY)``, after
+    transforms), by the summed |ΔY| + |ΔZ| in pixels, and whether it fills
+    the image exactly. ``(None, False)`` for a non-2-D shape."""
+    from midas_gui.constants import TILED_DETECTOR_PRESETS
+    try:
+        nz, ny = (int(v) for v in shape)
+    except (TypeError, ValueError):
+        return None, False
+    best, best_d = None, None
+    for name, lay in TILED_DETECTOR_PRESETS.items():
+        ey, ez = panel_layout_extent(lay)
+        d = abs(ey - ny) + abs(ez - nz)
+        if best_d is None or d < best_d:
+            best, best_d = name, d
+    return best, best_d == 0
+
+
+def detect_tiled_layout(image) -> Optional[str]:
+    """Preset name when ``image`` looks like a frame from a known tiled
+    detector: its shape matches the module grid AND the module gaps carry no
+    signal (sentinel <= 0 values on at least 90 % of gap pixels). A
+    monolithic detector of the same size would fail the second test."""
+    arr = np.asarray(image)
+    if arr.ndim != 2:
+        return None
+    name = match_tiled_preset(arr.shape)
+    if name is None:
+        return None
+    from midas_gui.constants import TILED_DETECTOR_PRESETS
+    gaps = panel_gap_mask(TILED_DETECTOR_PRESETS[name], arr.shape)
+    if not gaps.any():
+        return None
+    return name if float(np.mean(arr[gaps] <= 0)) >= 0.9 else None
 
 
 def _panel_spec(v1_params, panel_layout):

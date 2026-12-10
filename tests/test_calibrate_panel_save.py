@@ -393,3 +393,56 @@ def test_seed_from_result_with_nothing_refined_leaves_seed_untouched(app):
                    (tab._seed_en_lsd, tab._seed_en_bc, tab._seed_en_tx,
                     tab._seed_en_ty, tab._seed_en_tz))
     assert "no seedable parameters" in tab._seed_note.text()
+
+
+def _keys(path):
+    out = {}
+    for ln in path.read_text().splitlines():
+        parts = ln.split()
+        if parts and not parts[0].startswith("#"):
+            out.setdefault(parts[0], []).append(" ".join(parts[1:]))
+    return out
+
+
+@pytest.mark.parametrize("with_template", [False, True])
+def test_saved_paramstest_carries_one_panel_grid_and_beside_sidecars(
+        app, tmp_path, with_template):
+    """What MIDAS reads: one NPanels*/PanelSize*/PanelGaps*/PanelShiftsFile
+    each (the FF zipper turns a repeated key into a list), the shifts and the
+    residual map copied beside the paramstest, and a template's stale
+    PanelShiftsFile / ResidualCorrectionMap replaced, not kept."""
+    pytest.importorskip("midas_calibrate_v2")
+    from midas_gui.tab_calibrate import CalibrationTab
+    scratch = tmp_path / ".midas_scratch"
+    scratch.mkdir()
+    rcm = scratch / "residual_corr.bin"
+    rcm.write_bytes(b"\0" * 16)
+    res = _panel_result(None)
+    res.residual_corr_bin_path = str(rcm)
+    res.residual_corr_map = object()
+    res.im_trans = []
+    tpl = None
+    if with_template:
+        tpl = tmp_path / "template.txt"
+        tpl.write_text("RingThresh 1 80\nWavelength 0.1729\nNPanelsY 2\nNPanelsZ 2\n"
+                       "PanelSizeY 50\nPanelSizeZ 50\nPanelGapsY 3\nPanelGapsZ 3\n"
+                       "PanelShiftsFile old_panelshifts.txt\n"
+                       "ResidualCorrectionMap /gone/old.bin\n")
+    out = tmp_path / "out" / "geom.txt"
+    out.parent.mkdir()
+    tab = CalibrationTab()
+    tab._agent_mode = True
+    tab._result = res
+    tab._save_paramstest_to(str(out), str(tpl) if tpl else None)
+
+    k = _keys(out)
+    for key in ("NPanelsY", "NPanelsZ", "PanelSizeY", "PanelSizeZ",
+                "PanelShiftsFile", "ResidualCorrectionMap"):
+        assert len(k.get(key, [])) == 1, (key, k.get(key))
+    assert k["NPanelsY"] == ["1"] and k["NPanelsZ"] == ["2"]
+    assert k["PanelShiftsFile"] == [str(out.with_name("geom_panelshifts.txt"))]
+    assert k["ResidualCorrectionMap"] == [str(out.with_name("geom_residual_corr.bin"))]
+    assert out.with_name("geom_panelshifts.txt").is_file()
+    assert out.with_name("geom_residual_corr.bin").is_file()
+    if with_template:
+        assert k["RingThresh"] == ["1 80"]           # the rest is carried

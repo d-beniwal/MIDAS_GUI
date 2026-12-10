@@ -555,6 +555,64 @@ def materialize_panel_shifts(project_path, ref: str, arr) -> Optional[str]:
     return str(out_path)
 
 
+def _residual_map_array(result) -> Optional[np.ndarray]:
+    """The result's kept residual-correction map as a ``(NrPixelsZ,
+    NrPixelsY)`` float32 array, or ``None``.
+
+    Read from ``residual_corr_bin_path`` (the file integration actually
+    uses; a fresh result names one only for a map the fit kept, see
+    ``calib._confirm_residual_bin``), else from the in-memory
+    ``residual_corr_map`` tensor. Stored float32: the map is a few tenths of
+    a pixel, so the rounding is below 1e-7 px, and it halves the attempt.
+    """
+    try:
+        ny, nz = int(result.NrPixelsY), int(result.NrPixelsZ)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    arr = None
+    p = getattr(result, "residual_corr_bin_path", None)
+    if p and Path(str(p)).is_file():
+        flat = np.fromfile(str(p), dtype=np.float64)
+        if flat.size == ny * nz:
+            arr = flat.reshape(nz, ny)
+    if arr is None and p:
+        m = getattr(result, "residual_corr_map", None)
+        if m is not None:
+            m = m.detach().cpu().numpy() if hasattr(m, "detach") else np.asarray(m)
+            if m.size == ny * nz:
+                arr = m.reshape(nz, ny)
+    return None if arr is None else arr.astype(np.float32)
+
+
+def materialize_residual_map(project_path, ref: str, arr) -> Optional[str]:
+    """Write an embedded residual map (see :func:`_residual_map_array`) back
+    out as ``<project>_residual_maps/<attempt>_residual_corr.bin`` (float64,
+    row-major ``[z * NY + y]``, the layout ``save_residual_corr_bin`` and
+    the C ``ResidualCorrectionMap`` reader use), so a reopened calibration
+    keeps its map after the scratch folder that held the original is gone.
+    Returns the path, or ``None`` when there is no map."""
+    if arr is None or np.asarray(arr).size == 0:
+        return None
+    project_path = Path(project_path)
+    out_dir = project_path.with_name(project_path.stem + "_residual_maps")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    attempt_name = ref.rstrip("/").rsplit("/", 1)[-1]
+    out_path = out_dir / f"{attempt_name}_residual_corr.bin"
+    np.ascontiguousarray(arr, dtype=np.float64).tofile(str(out_path))
+    return str(out_path)
+
+
+def read_calib_attempt_residual_map(project_path, ref: str) -> Optional[np.ndarray]:
+    """The ``(NrPixelsZ, NrPixelsY)`` residual map embedded by
+    :func:`append_calibration_attempt`, or ``None`` (no map, or an attempt
+    saved before maps were embedded)."""
+    with h5py.File(project_path, "r") as f:
+        grp = f.get(ref.lstrip("/"))
+        if grp is None or "residual_corr_map" not in grp:
+            return None
+        return grp["residual_corr_map"][()]
+
+
 def read_calib_attempt_panel_shifts(project_path, ref: str) -> Optional[np.ndarray]:
     """The raw ``(N, 6)`` panel-shifts array embedded by
     :func:`append_calibration_attempt` (see :func:`_panel_shifts_array` for
@@ -585,6 +643,7 @@ def append_calibration_attempt(project_path, panel_key, *, cfg, result, loader_s
     mask = cfg_copy.pop("mask", None)
     embed_mask = mask is not None and not mask_is_file_backed
     panel_arr = _panel_shifts_array(getattr(result, "_panel_unpacked", None))
+    resid_arr = _residual_map_array(result) if result is not None else None
     from midas_gui.calib_uncertainty import uncertainty_snapshot
     uncertainty = uncertainty_snapshot(result, str(cfg_copy.get("mode") or ""))
     result_meta = sanitize_result_dict(result)
@@ -603,6 +662,7 @@ def append_calibration_attempt(project_path, panel_key, *, cfg, result, loader_s
         "mask_present": mask is not None,
         "mask_embedded": embed_mask,
         "panel_shifts_embedded": panel_arr is not None,
+        "residual_map_embedded": resid_arr is not None,
     }
     if extra:
         metadata.update(extra)
@@ -634,6 +694,8 @@ def append_calibration_attempt(project_path, panel_key, *, cfg, result, loader_s
             _write_array(att, "mask", mask)
         if panel_arr is not None:
             _write_array(att, "panel_shifts", panel_arr)
+        if resid_arr is not None:
+            _write_array(att, "residual_corr_map", resid_arr)
         if results:
             res_grp = att.create_group("results")
             for key in ("profile", "r_axis_px", "cake_2d", "eta_axis_deg", "resid_cake"):

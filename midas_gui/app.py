@@ -984,6 +984,15 @@ class MainWindow(QtWidgets.QMainWindow):
                     ps_path = project.materialize_panel_shifts(path, ref, panel_arr)
                     if ps_path:
                         meta["result"]["panel_shifts_path"] = ps_path
+                # Same for the residual-correction map: the stored path points
+                # into the working directory's scratch folder, which may be
+                # gone. An attempt saved before maps were embedded keeps its
+                # stored path (still used if that file exists).
+                resid_arr = project.read_calib_attempt_residual_map(path, ref)
+                if resid_arr is not None and meta.get("result") is not None:
+                    rc_path = project.materialize_residual_map(path, ref, resid_arr)
+                    if rc_path:
+                        meta["result"]["residual_corr_bin_path"] = rc_path
                 calib_attempts[k] = meta
             integrate_attempts = {}
             for k, ref in (sel.get("integrate_refs") or {}).items():
