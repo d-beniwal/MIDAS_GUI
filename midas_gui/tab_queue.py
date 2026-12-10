@@ -910,10 +910,66 @@ class BatchQueueTab(QtWidgets.QWidget):
         fields, _note = self._calib_fields_with_note(cal)
         return fields
 
+    def _queue_cli_record(self, item, cal):
+        """``cli_record.CliRecord`` for one queue sample: the ``batch_cli``
+        command that runs the same integration. The sample's averaged
+        dark/bright/(scaled) background are stored as arrays, so the command
+        uses exactly what the queue used. Never raises."""
+        import json
+        import os
+        import sys
+        from midas_gui.cli_record import CliRecord, RecordSink, map_output_dirs
+        rec = CliRecord(kind="integrate", exactness="equivalent", cwd=os.getcwd())
+        try:
+            sink = RecordSink(rec)
+            if cal.using_file():
+                calib = sink.reference(cal.file_path)
+            else:
+                calib = sink.text("calibration.json",
+                                  json.dumps(item.calibration_snapshot or {},
+                                             indent=2, default=str))
+            sp = item.spec
+            src = item.source_cfg
+            a = [sys.executable, "-m", "midas_gui.batch_cli", "--calib-file", calib,
+                 "--r-bin", str(float(sp.RBinSize)), "--eta-bin", str(float(sp.EtaBinSize)),
+                 "--r-min", str(float(sp.RMin)), "--r-max", str(float(sp.RMax)),
+                 "--eta-min", str(float(sp.EtaMin)), "--eta-max", str(float(sp.EtaMax)),
+                 "--source-type", src["type"], "--source-path", src["path"]]
+            if src.get("dataset"):
+                a += ["--dataset", src["dataset"]]
+            a += ["--chunk-size", str(src.get("chunk_size") or 0),
+                  "--combine-op", src.get("combine_op") or "mean",
+                  "--fmts", ",".join(item.fmts), "--kernel", str(item.kernel),
+                  "--weighted" if item.weighted else "--no-weighted",
+                  "--run-mode", "sequential", "--n-workers", "1"]
+            if item.multi_azimuth:
+                a += ["--multi-azimuth"]
+            if item.ion_csv_extras:
+                a += ["--ion-csv-extras", ",".join(item.ion_csv_extras)]
+            for name in ("dark", "bright", "background"):
+                arr = getattr(item, name)
+                if arr is not None:
+                    a += [f"--{name}", sink.array(f"{name}.tif", arr)]
+            if item.dark is not None or item.bright is not None:
+                a += ["--bright-mode", item.bright_mode]
+            a += ["--out-dir", str(item.out_dir)]
+        except Exception as e:
+            return CliRecord.unavailable(
+                "integrate", f"Could not build the equivalent batch_cli command: {e}")
+        rec.argvs = [a]
+        map_output_dirs(rec)
+        rec.notes.insert(0, "This sample was integrated by the Batch Queue inside the "
+                            "GUI. The command runs the same integration headless "
+                            "(python -m midas_gui.batch_cli). The averaged dark/"
+                            "bright and the scaled background are stored in "
+                            "cli/files.")
+        return rec
+
     def _build_run_items(self, rows) -> list:
         from midas_gui.helpers import average_field, source_kind
         st = self._settings_dict()
         specs, items = {}, []
+        self._run_cli = {}        # sample key -> cli_record.CliRecord
         for ci, (cal, corr, sample, out_dir) in enumerate(rows):
             cal_key = f"cal{id(cal)}"
             if cal_key not in specs:
@@ -949,6 +1005,7 @@ class BatchQueueTab(QtWidgets.QWidget):
                 im_trans=tuple((self._calib_fields(cal) or {}).get("im_trans") or ()),
                 calibration_snapshot=self._calib_fields(cal),
                 extra={"corrections_node": corr.name, "calibration_node": cal.name}))
+            self._run_cli[key] = self._queue_cli_record(items[-1], cal)
         return items
 
     def _key_for(self, cal, corr, sample) -> str:
@@ -1064,6 +1121,7 @@ class BatchQueueTab(QtWidgets.QWidget):
                 # per-sample project; the origin goes in `extra` instead.
                 calib_attempt_ref=None,
                 environment=getattr(self, "_env", None),
+                cli_record=getattr(self, "_run_cli", {}).get(key),
                 extra={"active_profile": settings.active_profile(),
                        "queue": {"calibration_node": cal.name,
                                   "corrections_node": corr.name,

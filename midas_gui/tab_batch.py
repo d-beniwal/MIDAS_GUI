@@ -2362,6 +2362,9 @@ class BatchTab(QtWidgets.QWidget):
             "ion_csv_extras": list(self._ion_csv_extras()),
         }
         self._last_axis_ctx = (lsd, px, wl)
+        # The headless command that runs this same integration, for the
+        # project attempt's cli tree (see cli_record.py).
+        self._last_run_cli = self._inprocess_cli_record(src_cfg, out_dir)
         # Stashed for the Save button, which runs long after this method
         # returns and has no other way to recover the geometry/kernel this
         # run used (needed for cake_hdf5.write_cake_h5 on a multi-azimuth
@@ -2401,6 +2404,207 @@ class BatchTab(QtWidgets.QWidget):
         self._worker.log_line.connect(self._emit)
         self._worker.geom_ready.connect(lambda ctx, s=sig: self._cache_geom(s, ctx))
         self._worker.start()
+
+    def _inprocess_cli_record(self, src_cfg, out_dir):
+        """``cli_record.CliRecord`` for an in-process run: the ``batch_cli``
+        command that runs the same integration. Never raises; a command that
+        cannot be built becomes an "unavailable" record saying why."""
+        import os
+        from midas_gui.cli_record import CliRecord, RecordSink, map_output_dirs
+        rec = CliRecord(kind="integrate", exactness="equivalent", cwd=os.getcwd())
+        out = Path(out_dir) if out_dir else Path(".")
+        try:
+            argvs, _dark = self._batch_cli_argvs(
+                RecordSink(rec), src_cfg, [(out, src_cfg.get("paths") or [])],
+                out, rec.notes)
+        except Exception as e:
+            return CliRecord.unavailable(
+                "integrate", f"Could not build the equivalent batch_cli command: {e}")
+        if not argvs:
+            return CliRecord.unavailable(
+                "integrate", "No equivalent batch_cli command: the dark could not "
+                             "be resolved for a command line.")
+        rec.argvs = argvs
+        map_output_dirs(rec)
+        rec.notes.insert(0, "This integration ran inside the GUI. The command runs "
+                            "the same integration headless (python -m "
+                            "midas_gui.batch_cli).")
+        if not out_dir:
+            rec.notes.append("The GUI run had no Output folder; the command needs "
+                             "one, so it writes to the current folder.")
+        return rec
+
+    def _batch_cli_argvs(self, sink, src_cfg, targets, out_path, notes):
+        """The ``batch_cli`` command line(s) for the current settings: one
+        argv per ``(out_dir, paths)`` target.
+
+        Shared by "Run as job" and the command record of an in-process run.
+        ``sink`` (``cli_record.FileSink`` or ``RecordSink``) receives every
+        input that has no file of its own (a Tab-2 calibration, the mask,
+        bright/background, an explicit dark) and returns the path to put in
+        the argv. Settings the command cannot carry are appended to
+        ``notes``. Raises ``ValueError`` when the calibration is missing.
+        Returns ``(argvs, dark_cache)``.
+        """
+        fmts = self._fmt.checked_keys()
+        rebin_cfg = self._rebin_cfg()
+        multi_azimuth = self._multi_azimuth_chk.isChecked()
+        # Materialize the calibration this run uses to a standalone file so
+        # the background process never needs Tab 2's live in-memory result.
+        if self._use_tab2_btn.isChecked():
+            if self._calib_result is None:
+                raise ValueError("No calibration from Tab 2. Run Tab 2 first.")
+            calib_path = sink.paramstest("_bg_job_calibration.txt", self._calib_result)
+        else:
+            calib_path = self._json_ed.text().strip()
+            if not calib_path or not Path(calib_path).exists():
+                raise ValueError(f"Calibration file not found: {calib_path}")
+            calib_path = sink.reference(calib_path)
+
+        argv = [sys.executable, "-m", "midas_gui.batch_cli",
+               "--calib-file", str(calib_path),
+               "--r-bin", str(self._r_bin.value()), "--eta-bin", str(self._e_bin.value())]
+        # R min is sent even at 0 (0 is a real value; omitting it made the
+        # backend fall back to its own RMin=10). Rmax 0 = auto, so omitted.
+        argv += ["--r-min", str(self._r_min.value())]
+        if self._r_max.value():
+            argv += ["--r-max", str(self._r_max.value())]
+        # The azimuthal window was never forwarded, so a detached job always
+        # integrated the full circle whatever η min/max said.
+        argv += ["--eta-min", str(self._eta_min.value()),
+                 "--eta-max", str(self._eta_max.value())]
+
+        # The source files and the output dir are the ONLY per-folder parts;
+        # everything else below is shared, so these are appended last, once
+        # per target. A glob/single-file source has no per-folder split and
+        # ignores gpaths entirely.
+        def _target_args(gpaths, gdir):
+            a = []
+            if src_cfg["type"] == "tiff_glob":
+                a += ["--source-type", "tiff_glob", "--source-path", src_cfg["path"]]
+            elif src_cfg["type"] == "hdf5":
+                a += ["--source-type", "hdf5", "--source-path", src_cfg["path"],
+                      "--dataset", src_cfg.get("dataset", "frames")]
+            elif src_cfg["type"] == "hdf5_stack_glob":
+                a += ["--source-type", "hdf5_stack_glob", "--source-paths", *gpaths,
+                      "--dataset", src_cfg.get("dataset", "exchange/data")]
+            elif src_cfg["type"] == "ge":
+                a += ["--source-type", "ge", "--source-path", src_cfg["path"]]
+            elif src_cfg["type"] == "ge_stack_glob":
+                a += ["--source-type", "ge_stack_glob", "--source-paths", *gpaths]
+            else:
+                a += ["--source-type", "tiff_list", "--source-paths", *gpaths]
+            return a + ["--out-dir", str(gdir)]
+
+        argv += ["--fmts", ",".join(fmts), "--kernel", self._kernel.currentData()]
+        # Output rebin (Bin type = Q or 2theta). The underlying integration
+        # grid is still R-uniform in every case -- these only resample the
+        # finished profile, exactly as the in-process run does.
+        if rebin_cfg:
+            argv += ["--rebin-unit", rebin_cfg["unit"],
+                     "--rebin-min", str(rebin_cfg["min"]),
+                     "--rebin-max", str(rebin_cfg["max"]),
+                     "--rebin-step", str(rebin_cfg["step"])]
+
+        # start/end are FILE/SCAN NUMBERS (batch_cli.py's --frame-start/
+        # --frame-end match this meaning now); chunk_size/combine_op are
+        # "Combine sub-frames" — both baked into src_cfg by a unify_combine
+        # panel (see widgets.DataLoaderPanel.source_cfg), so just forward
+        # them verbatim rather than going through frame_range() (which is
+        # always (0, None, 1) for this panel — see its docstring).
+        chunk_size = src_cfg.get("chunk_size")
+        argv += ["--chunk-size", str(chunk_size if chunk_size is not None else 0),
+                 "--combine-op", src_cfg.get("combine_op") or "mean"]
+        if src_cfg.get("frame_start") is not None:
+            argv += ["--frame-start", str(src_cfg["frame_start"])]
+        if src_cfg.get("frame_end") is not None:
+            argv += ["--frame-end", str(src_cfg["frame_end"])]
+
+        if multi_azimuth:
+            argv += ["--multi-azimuth"]
+        # The job cannot see the run-mode combo: without these it always ran
+        # sequentially whatever Batch Parallel / worker count said.
+        argv += ["--run-mode", str(self._run_mode.currentData() or "sequential"),
+                 "--n-workers", str(int(self._n_workers.value()))]
+        if self._drift_chk.isChecked():
+            notes.append(
+                "drift correction is not carried into a "
+                "background job (the trajectory cannot be passed to it) — the "
+                "job integrates with the nominal geometry. Run in-process to "
+                "apply drift correction.")
+        argv += ["--weighted"] if bool(self._azim.currentData()) else ["--no-weighted"]
+
+        # Rotation angle. Emitted from the same _omega_cfg() the in-process
+        # run uses, so both paths write identical omegas for identical
+        # settings — this argv is the only channel a background job has to
+        # learn them, and omitting it silently wrote ω=0 on every frame.
+        # start/step go out unconditionally (even at 0/0, which is a real
+        # angle, not "unset") so the launched command line in the Logs tab
+        # always states the angles the job will record.
+        ome = self._omega_cfg()
+        argv += ["--ome-start", str(ome["start"]), "--ome-step", str(ome["step"])]
+        if ome["channel"]:
+            argv += ["--ome-channel", ome["channel"]]
+        if ome["collapse"]:
+            argv += ["--ome-collapse"]
+        # Same reasoning as the omega block above: the job cannot see the
+        # combo, so an omitted flag would silently fall back to per-frame
+        # archives and the two run paths would disagree.
+        argv += ["--zarr-grouping", self._zarr_grouping_key()]
+        # Same reasoning again: the job cannot see the checkboxes, so an
+        # omitted flag would quietly drop the optional columns on this path
+        # only, and the two run modes would disagree about the same run.
+        extras = self._ion_csv_extras()
+        if extras:
+            argv += ["--ion-csv-extras", ",".join(extras)]
+
+        if self._corr_widget.polar_check.isChecked():
+            argv += ["--polarization",
+                     "--pol-fraction", str(self._corr_widget.pol_fraction.value()),
+                     "--pol-plane", str(self._corr_widget.pol_plane.value())]
+        if self._corr_widget.solid_check.isChecked():
+            argv += ["--solid-angle"]
+        if self._var_check.isChecked() and not self._corr_widget.any_enabled():
+            argv += ["--variance", "--error-model", self._err_model.currentText()]
+
+        mask = self._loader.composite_mask()
+        if mask is not None:
+            argv += ["--mask", sink.array("_bg_job_mask.tif", mask, dtype="uint8")]
+        # Bright and background are properties of the RUN. The dark is not:
+        # it belongs to the source folder, and is attached per target below
+        # so a recursive pick spanning many folders gets each folder's own.
+        for name, arr in (("bright", self._loader.bright()),
+                          ("background", self._loader.background())):
+            if arr is not None:
+                argv += [f"--{name}", sink.array(f"_bg_job_{name}.tif", arr)]
+        if self._loader.dark() is not None or self._loader.bright() is not None:
+            argv += ["--bright-mode", self._loader.bright_mode()]
+
+        monitor_file = self._mon_ed.text().strip()
+        if monitor_file:
+            argv += ["--monitor-file", monitor_file]
+
+        # Resolved at curation rather than inside the job: the GUI holds
+        # the policy and already emits one batch_cli invocation per source
+        # folder, so resolving here keeps ONE implementation and surfaces
+        # an unresolvable dark now instead of in a screenlog hours later.
+        # See .context/ROADMAP.md, "Background jobs and the dark".
+        from midas_gui.dark_policy import DarkArgBuilder
+        dark_cache, argvs = DarkArgBuilder(out_path, sink=sink), []
+        for gd, gp in targets:
+            # A single HDF5 file comes through source_cfg() as "path",
+            # not "paths", so its group carries NO file list -- and an
+            # earlier version of this loop passed that case through
+            # without a dark at all, silently. The probe falls back to
+            # the cfg's own path; explicit mode does not really need one
+            # (the array is already in hand), but resolution wants
+            # something to read an exposure from.
+            probe = gp[0] if gp else (src_cfg.get("path") or "")
+            darg = dark_cache.arg_for(probe, self._loader.dark_request())
+            if darg is None:
+                continue          # no valid dark — this folder is skipped
+            argvs.append(argv + darg + _target_args(gp, gd))
+        return argvs, dark_cache
 
     def _run_as_job(self):
         """Launch this same integration as a detached background `screen`
@@ -2477,149 +2681,15 @@ class BatchTab(QtWidgets.QWidget):
                 f"{self._rebin_label()}-uniform bins yet. Uncheck "
                 f"Multi-azimuth output, or set Bin type back to Radial."); return
 
-        import tifffile
-        from midas_gui.helpers import write_standalone_paramstest
-        # Materialize the calibration this run uses to a standalone file so
-        # the background process never needs Tab 2's live in-memory result.
-        if self._use_tab2_btn.isChecked():
-            if self._calib_result is None:
-                QtWidgets.QMessageBox.critical(
-                    self, "Calibration error", "No calibration from Tab 2. Run Tab 2 first."); return
-            calib_path = out_path / "_bg_job_calibration.txt"
-            write_standalone_paramstest(self._calib_result, calib_path)
-        else:
-            calib_path = self._json_ed.text().strip()
-            if not calib_path or not Path(calib_path).exists():
-                QtWidgets.QMessageBox.critical(
-                    self, "Calibration error",
-                    f"Calibration file not found: {calib_path}"); return
-
-        argv = [sys.executable, "-m", "midas_gui.batch_cli",
-               "--calib-file", str(calib_path),
-               "--r-bin", str(self._r_bin.value()), "--eta-bin", str(self._e_bin.value())]
-        # R min is sent even at 0 (0 is a real value; omitting it made the
-        # backend fall back to its own RMin=10). Rmax 0 = auto, so omitted.
-        argv += ["--r-min", str(self._r_min.value())]
-        if self._r_max.value():
-            argv += ["--r-max", str(self._r_max.value())]
-        # The azimuthal window was never forwarded, so a detached job always
-        # integrated the full circle whatever η min/max said.
-        argv += ["--eta-min", str(self._eta_min.value()),
-                 "--eta-max", str(self._eta_max.value())]
-
-        # The source files and the output dir are the ONLY per-folder parts;
-        # everything else below is shared, so these are appended last, once
-        # per target. A glob/single-file source has no per-folder split and
-        # ignores gpaths entirely.
-        def _target_args(gpaths, gdir):
-            a = []
-            if src_cfg["type"] == "tiff_glob":
-                a += ["--source-type", "tiff_glob", "--source-path", src_cfg["path"]]
-            elif src_cfg["type"] == "hdf5":
-                a += ["--source-type", "hdf5", "--source-path", src_cfg["path"],
-                      "--dataset", src_cfg.get("dataset", "frames")]
-            elif src_cfg["type"] == "hdf5_stack_glob":
-                a += ["--source-type", "hdf5_stack_glob", "--source-paths", *gpaths,
-                      "--dataset", src_cfg.get("dataset", "exchange/data")]
-            elif src_cfg["type"] == "ge":
-                a += ["--source-type", "ge", "--source-path", src_cfg["path"]]
-            elif src_cfg["type"] == "ge_stack_glob":
-                a += ["--source-type", "ge_stack_glob", "--source-paths", *gpaths]
-            else:
-                a += ["--source-type", "tiff_list", "--source-paths", *gpaths]
-            return a + ["--out-dir", str(gdir)]
-
-        argv += ["--fmts", ",".join(fmts), "--kernel", self._kernel.currentData()]
-        # Output rebin (Bin type = Q or 2theta). The underlying integration
-        # grid is still R-uniform in every case -- these only resample the
-        # finished profile, exactly as the in-process run does.
-        if rebin_cfg:
-            argv += ["--rebin-unit", rebin_cfg["unit"],
-                     "--rebin-min", str(rebin_cfg["min"]),
-                     "--rebin-max", str(rebin_cfg["max"]),
-                     "--rebin-step", str(rebin_cfg["step"])]
-
-        # start/end are FILE/SCAN NUMBERS (batch_cli.py's --frame-start/
-        # --frame-end match this meaning now); chunk_size/combine_op are
-        # "Combine sub-frames" — both baked into src_cfg by a unify_combine
-        # panel (see widgets.DataLoaderPanel.source_cfg), so just forward
-        # them verbatim rather than going through frame_range() (which is
-        # always (0, None, 1) for this panel — see its docstring).
-        chunk_size = src_cfg.get("chunk_size")
-        argv += ["--chunk-size", str(chunk_size if chunk_size is not None else 0),
-                 "--combine-op", src_cfg.get("combine_op") or "mean"]
-        if src_cfg.get("frame_start") is not None:
-            argv += ["--frame-start", str(src_cfg["frame_start"])]
-        if src_cfg.get("frame_end") is not None:
-            argv += ["--frame-end", str(src_cfg["frame_end"])]
-
-        if multi_azimuth:
-            argv += ["--multi-azimuth"]
-        # The job cannot see the run-mode combo: without these it always ran
-        # sequentially whatever Batch Parallel / worker count said.
-        argv += ["--run-mode", str(self._run_mode.currentData() or "sequential"),
-                 "--n-workers", str(int(self._n_workers.value()))]
-        if self._drift_chk.isChecked():
-            self._log.append(
-                "[batch] WARNING: drift correction is not carried into a "
-                "background job (the trajectory cannot be passed to it) — the "
-                "job integrates with the nominal geometry. Run in-process to "
-                "apply drift correction.")
-        argv += ["--weighted"] if bool(self._azim.currentData()) else ["--no-weighted"]
-
-        # Rotation angle. Emitted from the same _omega_cfg() the in-process
-        # run uses, so both paths write identical omegas for identical
-        # settings — this argv is the only channel a background job has to
-        # learn them, and omitting it silently wrote ω=0 on every frame.
-        # start/step go out unconditionally (even at 0/0, which is a real
-        # angle, not "unset") so the launched command line in the Logs tab
-        # always states the angles the job will record.
-        ome = self._omega_cfg()
-        argv += ["--ome-start", str(ome["start"]), "--ome-step", str(ome["step"])]
-        if ome["channel"]:
-            argv += ["--ome-channel", ome["channel"]]
-        if ome["collapse"]:
-            argv += ["--ome-collapse"]
-        # Same reasoning as the omega block above: the job cannot see the
-        # combo, so an omitted flag would silently fall back to per-frame
-        # archives and the two run paths would disagree.
-        argv += ["--zarr-grouping", self._zarr_grouping_key()]
-        # Same reasoning again: the job cannot see the checkboxes, so an
-        # omitted flag would quietly drop the optional columns on this path
-        # only, and the two run modes would disagree about the same run.
-        extras = self._ion_csv_extras()
-        if extras:
-            argv += ["--ion-csv-extras", ",".join(extras)]
-
-        if self._corr_widget.polar_check.isChecked():
-            argv += ["--polarization",
-                     "--pol-fraction", str(self._corr_widget.pol_fraction.value()),
-                     "--pol-plane", str(self._corr_widget.pol_plane.value())]
-        if self._corr_widget.solid_check.isChecked():
-            argv += ["--solid-angle"]
-        if self._var_check.isChecked() and not self._corr_widget.any_enabled():
-            argv += ["--variance", "--error-model", self._err_model.currentText()]
-
-        mask = self._loader.composite_mask()
-        if mask is not None:
-            mask_path = out_path / "_bg_job_mask.tif"
-            tifffile.imwrite(str(mask_path), mask.astype("uint8"))
-            argv += ["--mask", str(mask_path)]
-        # Bright and background are properties of the RUN. The dark is not:
-        # it belongs to the source folder, and is attached per target below
-        # so a recursive pick spanning many folders gets each folder's own.
-        for name, arr in (("bright", self._loader.bright()),
-                          ("background", self._loader.background())):
-            if arr is not None:
-                p = out_path / f"_bg_job_{name}.tif"
-                tifffile.imwrite(str(p), np.asarray(arr, dtype=np.float32))
-                argv += [f"--{name}", str(p)]
-        if self._loader.dark() is not None or self._loader.bright() is not None:
-            argv += ["--bright-mode", self._loader.bright_mode()]
-
-        monitor_file = self._mon_ed.text().strip()
-        if monitor_file:
-            argv += ["--monitor-file", monitor_file]
+        notes = []
+        from midas_gui.cli_record import FileSink
+        try:
+            argvs, dark_cache = self._batch_cli_argvs(
+                FileSink(out_path), src_cfg, targets, out_path, notes)
+        except ValueError as e:
+            QtWidgets.QMessageBox.critical(self, "Calibration error", str(e)); return
+        for note in notes:
+            self._log.append(f"[batch] WARNING: {note}")
 
         # Progress-bar estimate only — reopen the (already start/end-filtered,
         # chunk-combined) source the same way the job itself will, rather
@@ -2630,26 +2700,6 @@ class BatchTab(QtWidgets.QWidget):
         except Exception:
             total = self._loader.n_frames() or 1
 
-        # Resolved at curation rather than inside the job: the GUI holds
-        # the policy and already emits one batch_cli invocation per source
-        # folder, so resolving here keeps ONE implementation and surfaces
-        # an unresolvable dark now instead of in a screenlog hours later.
-        # See .context/ROADMAP.md, "Background jobs and the dark".
-        from midas_gui.dark_policy import DarkArgBuilder
-        dark_cache, argvs = DarkArgBuilder(out_path), []
-        for gd, gp in targets:
-            # A single HDF5 file comes through source_cfg() as "path",
-            # not "paths", so its group carries NO file list -- and an
-            # earlier version of this loop passed that case through
-            # without a dark at all, silently. The probe falls back to
-            # the cfg's own path; explicit mode does not really need one
-            # (the array is already in hand), but resolution wants
-            # something to read an exposure from.
-            probe = gp[0] if gp else (src_cfg.get("path") or "")
-            darg = dark_cache.arg_for(probe, self._loader.dark_request())
-            if darg is None:
-                continue          # no valid dark — this folder is skipped
-            argvs.append(argv + darg + _target_args(gp, gd))
         if dark_cache.skipped and not self._confirm_dark_skips(
                 dark_cache.skipped):
             return
@@ -2971,6 +3021,7 @@ class BatchTab(QtWidgets.QWidget):
                 extra={"active_profile": settings.active_profile(),
                        "n_eta_bins": n_eta_bins,
                        "eta_axis_deg": (eta_axis.tolist() if eta_axis is not None else None)},
+                cli_record=getattr(self, "_last_run_cli", None),
                 **self._last_run_fields)
             self._log.append(f"Logged to project: {ref}")
         except Exception:

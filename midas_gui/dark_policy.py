@@ -441,9 +441,12 @@ class DarkArgBuilder:
     That is one file per panel, not one per step.
     """
 
-    def __init__(self, out_dir, prefix: str = "_bg_job_dark"):
+    def __init__(self, out_dir, prefix: str = "_bg_job_dark", sink=None):
         self._dir = out_dir
         self._prefix = prefix
+        #: Optional ``cli_record`` sink. When set, an explicit dark goes to it
+        #: (a command record keeps the array) instead of a TIFF in ``out_dir``.
+        self._sink = sink
         self._explicit: dict = {}
         self._tree: dict = {}     # (root, exposure, dataset) -> survey
         self.skipped: list = []
@@ -485,11 +488,14 @@ class DarkArgBuilder:
         path = self._explicit.get(tag)
         if path is None:
             import numpy as _np
-            import tifffile as _tiff
             name = f"{self._prefix}{('_' + tag) if tag else ''}.tif"
-            path = self._dir / name
-            _tiff.imwrite(str(path),
-                          _np.asarray(choice.array, dtype=_np.float32))
+            if self._sink is not None:
+                path = self._sink.array(name, choice.array)
+            else:
+                import tifffile as _tiff
+                path = self._dir / name
+                _tiff.imwrite(str(path),
+                              _np.asarray(choice.array, dtype=_np.float32))
             self._explicit[tag] = path
         return ["--dark", str(path)]
 

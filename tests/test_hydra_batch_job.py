@@ -349,6 +349,25 @@ def test_the_launched_argvs_carry_each_panels_own_caking_and_calibration(
         assert a.r_max == (live["R_MAX"] or None)
         assert a.r_min == (live["R_MIN"] or None)
 
+    # The command recorded for an in-process panel run (the project
+    # attempt's cli tree) is the same argv this job runs for that panel,
+    # apart from where in-memory sidecars live.
+    for s in steps[:2]:
+        out_dir = s[s.index("--out-dir") + 1]
+        n = int(Path(out_dir).name[2:])
+        src = s.index("--source-type")
+        paths = s[s.index("--source-paths") + 1:s.index("--out-dir")] \
+            if "--source-paths" in s else [s[s.index("--source-path") + 1]]
+        paths = [p for p in paths if not p.startswith("--")]
+        rec = page._panel_cli_record(n, page._source_cfg_for_paths(n, paths), out_dir)
+        assert rec.exactness == "equivalent", rec.notes
+        r = rec.argvs[0]
+        assert len(r) == len(s)
+        for x, y in zip(s, r):
+            if x != y:
+                assert "_bg_job_" in x and y.startswith("cli_files/_bg_job_"), (x, y)
+        assert r[src:] == s[src:]
+
     # Every command that will run is recorded beside the data, in the logs/
     # folder the MPE SAXS/WAXS workflow established. ~/.midas_gui/jobs/ has
     # the same chain, but it is keyed by session name in a directory nobody

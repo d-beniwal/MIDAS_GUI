@@ -137,6 +137,7 @@ class HydraBatchPage(QtWidgets.QWidget):
         self._geom_sig: dict = {}        # panel_num -> signature the cache was built for
         self._last_run_inputs: dict = {}  # panel_num -> JSON-safe run inputs (provenance)
         self._last_run_fields: dict = {}  # panel_num -> {mask, mask_is_file_backed}
+        self._last_run_cli: dict = {}     # panel_num -> cli_record.CliRecord
         self._last_results: dict = {}     # panel_num -> {r_axis_px, profiles, sigmas, frame_ids}
         self._last_axis_ctx: dict = {}    # panel_num -> (lsd, px, wl) — for the Save button
         self._project_ctx = None
@@ -1980,66 +1981,16 @@ class HydraBatchPage(QtWidgets.QWidget):
             return
         root.mkdir(parents=True, exist_ok=True)
 
-        import tifffile
-        from midas_gui.helpers import write_standalone_paramstest
-
         # ── per-panel argv prefixes (everything except source and out-dir) ──
+        from midas_gui.cli_record import FileSink
+        sink = FileSink(root)
         base: dict = {}
         for n in panels:
-            card = self._cards[n]
-            if card.using_file():
-                calib_path = card.file_path()
-                if not calib_path or not Path(calib_path).exists():
-                    QtWidgets.QMessageBox.critical(
-                        self, "Calibration error",
-                        f"ge{n}: calibration file not found: {calib_path}")
-                    return
-            else:
-                if card.result is None:
-                    QtWidgets.QMessageBox.critical(
-                        self, "Calibration error",
-                        f"ge{n}: no calibration from the Calibrate tab. "
-                        "Run its Hydra fit first.")
-                    return
-                calib_path = root / f"_bg_job_calibration_ge{n}.txt"
-                write_standalone_paramstest(card.result, calib_path)
-
-            c = card.caking()
-            shared_rmax = self.shared_auto_rmax()
-            a = [sys.executable, "-m", "midas_gui.batch_cli",
-                 "--calib-file", str(calib_path),
-                 "--tx", str(hydra.fixed_tx(n)),     # fixed installation azimuth
-                 "--r-bin", str(c["R_STEP"]), "--eta-bin", str(c["ETA_STEP"])]
-            if c["R_MIN"]:
-                a += ["--r-min", str(c["R_MIN"])]
-            if c["R_MAX"]:            # 0.0 is the "auto" sentinel, not a radius
-                a += ["--r-max", str(c["R_MAX"])]
-            elif shared_rmax:         # auto -> ONE value for all panels (combine)
-                a += ["--r-max", str(shared_rmax)]
-            # Always sent, unlike R: a panel's wedge is the whole point of
-            # Hydra, and an omitted flag means the full circle rather than
-            # "unchanged" — ge1's range even straddles the ±180 branch cut.
-            a += ["--eta-min", str(c["ETA_MIN"]), "--eta-max", str(c["ETA_MAX"])]
-            a += ["--fmts", ",".join(fmts), "--kernel", self._kernel.currentData()]
-            a += self._shared_job_args()
-
-            mask = self._loader.composite_mask(n)
-            if mask is not None:
-                p = root / f"_bg_job_mask_ge{n}.tif"
-                tifffile.imwrite(str(p), mask.astype("uint8"))
-                a += ["--mask", str(p)]
-            # Bright and background are properties of the RUN, so one per
-            # panel is right. The dark is not: it belongs to the scan, and
-            # is attached per (scan, panel) in the units loop below.
-            for name, arr in (("bright", self._loader.bright(n)),
-                              ("background", self._loader.background(n))):
-                if arr is not None:
-                    p = root / f"_bg_job_{name}_ge{n}.tif"
-                    tifffile.imwrite(str(p), np.asarray(arr, dtype=np.float32))
-                    a += [f"--{name}", str(p)]
-            if self._loader.dark(n) is not None or self._loader.bright(n) is not None:
-                a += ["--bright-mode", self._loader.bright_mode()]
-            base[n] = a
+            try:
+                base[n] = self._panel_cli_prefix(n, sink, fmts)
+            except ValueError as e:
+                QtWidgets.QMessageBox.critical(self, "Calibration error", str(e))
+                return
 
         # ── one step per (scan, panel), plus a combine per scan ──
         combine = (getattr(self, "_combine_zarr_chk", None) is not None
@@ -2253,6 +2204,89 @@ class HydraBatchPage(QtWidgets.QWidget):
             QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel,
             QtWidgets.QMessageBox.Yes)
         return btn == QtWidgets.QMessageBox.Yes
+
+    def _panel_cli_prefix(self, n: int, sink, fmts) -> list:
+        """One panel's ``batch_cli`` argv, everything except the source, the
+        dark and ``--out-dir``. Shared by "Run as job" and the command record
+        of an in-process panel run. ``sink`` (``cli_record.FileSink`` or
+        ``RecordSink``) takes the inputs that have no file of their own and
+        returns the path for the argv. Raises ``ValueError`` when the panel's
+        calibration is missing."""
+        card = self._cards[n]
+        if card.using_file():
+            calib_path = card.file_path()
+            if not calib_path or not Path(calib_path).exists():
+                raise ValueError(f"ge{n}: calibration file not found: {calib_path}")
+            calib_path = sink.reference(calib_path)
+        else:
+            if card.result is None:
+                raise ValueError(f"ge{n}: no calibration from the Calibrate tab. "
+                                 "Run its Hydra fit first.")
+            calib_path = sink.paramstest(f"_bg_job_calibration_ge{n}.txt", card.result)
+
+        c = card.caking()
+        shared_rmax = self.shared_auto_rmax()
+        a = [sys.executable, "-m", "midas_gui.batch_cli",
+             "--calib-file", str(calib_path),
+             "--tx", str(hydra.fixed_tx(n)),     # fixed installation azimuth
+             "--r-bin", str(c["R_STEP"]), "--eta-bin", str(c["ETA_STEP"])]
+        if c["R_MIN"]:
+            a += ["--r-min", str(c["R_MIN"])]
+        if c["R_MAX"]:            # 0.0 is the "auto" sentinel, not a radius
+            a += ["--r-max", str(c["R_MAX"])]
+        elif shared_rmax:         # auto -> ONE value for all panels (combine)
+            a += ["--r-max", str(shared_rmax)]
+        # Always sent, unlike R: a panel's wedge is the whole point of
+        # Hydra, and an omitted flag means the full circle rather than
+        # "unchanged" — ge1's range even straddles the ±180 branch cut.
+        a += ["--eta-min", str(c["ETA_MIN"]), "--eta-max", str(c["ETA_MAX"])]
+        a += ["--fmts", ",".join(fmts), "--kernel", self._kernel.currentData()]
+        a += self._shared_job_args()
+
+        mask = self._loader.composite_mask(n)
+        if mask is not None:
+            a += ["--mask", sink.array(f"_bg_job_mask_ge{n}.tif", mask, dtype="uint8")]
+        # Bright and background are properties of the RUN, so one per
+        # panel is right. The dark is not: it belongs to the scan, and
+        # is attached per (scan, panel) by the caller.
+        for name, arr in (("bright", self._loader.bright(n)),
+                          ("background", self._loader.background(n))):
+            if arr is not None:
+                a += [f"--{name}", sink.array(f"_bg_job_{name}_ge{n}.tif", arr)]
+        if self._loader.dark(n) is not None or self._loader.bright(n) is not None:
+            a += ["--bright-mode", self._loader.bright_mode()]
+        return a
+
+    def _panel_cli_record(self, n: int, src_cfg: dict, out_dir):
+        """``cli_record.CliRecord`` for an in-process panel run: the
+        ``batch_cli`` command that integrates the same panel. Never raises."""
+        import os
+        from midas_gui.cli_record import CliRecord, RecordSink, map_output_dirs
+        rec = CliRecord(kind="integrate", exactness="equivalent", cwd=os.getcwd())
+        try:
+            sink = RecordSink(rec)
+            argv = self._panel_cli_prefix(n, sink, self._fmt.checked_keys())
+            paths = list(src_cfg.get("paths") or [src_cfg.get("path")])
+            darg = DarkArgBuilder(Path(out_dir or "."), sink=sink).arg_for(
+                paths[0], self._loader.dark_request(n), tag=f"ge{n}")
+            if darg is None:
+                return CliRecord.unavailable(
+                    "integrate", f"ge{n}: no equivalent batch_cli command: the dark "
+                                 "could not be resolved for a command line.")
+            argv += darg + self._source_job_args(n, paths) + ["--out-dir", str(out_dir or ".")]
+        except Exception as e:
+            return CliRecord.unavailable(
+                "integrate", f"ge{n}: could not build the equivalent batch_cli command: {e}")
+        rec.argvs = [argv]
+        map_output_dirs(rec)
+        rec.notes.insert(0, f"Panel ge{n} was integrated inside the GUI. The command "
+                            "integrates the same panel headless (python -m "
+                            "midas_gui.batch_cli). The four-panel combine is not part "
+                            "of this attempt.")
+        if not out_dir:
+            rec.notes.append("The GUI run had no Output folder; the command needs one, "
+                             "so it writes to the current folder.")
+        return rec
 
     def _shared_job_args(self) -> list:
         """The run settings that are the same for every panel and every scan
@@ -2580,6 +2614,7 @@ class HydraBatchPage(QtWidgets.QWidget):
             "q_cfg": q_cfg, "weighted": weighted, "bright_mode": bright_mode,
             "mask_sources": self._loader.get_state().get("masks", {}).get(n),
         }
+        self._last_run_cli[n] = self._panel_cli_record(n, src_cfg, out_dir)
         self._last_run_fields[n] = {
             "mask": mask,
             "mask_is_file_backed": mask is not None and not self._loader.has_live_mask_source(n),
@@ -2659,6 +2694,7 @@ class HydraBatchPage(QtWidgets.QWidget):
                 inputs=self._last_run_inputs.get(n, {}), finished_payload=data,
                 calibration_snapshot=calib_fields, calib_attempt_ref=calib_ref,
                 extra={"active_profile": settings.active_profile()},
+                cli_record=self._last_run_cli.get(n),
                 **self._last_run_fields.get(n, {}))
             self._log.append(f"[ge{n}] logged to project: {ref}")
         except Exception:

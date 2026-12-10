@@ -76,7 +76,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--job-dir", required=True,
                    help=f"Directory holding {JOB_JSON}/{JOB_NPZ}; "
                         f"{RESULT_PKL} is written here on success.")
+    p.add_argument("--write-json", default=None, metavar="PATH",
+                   help="Also write the calibrated geometry as a calibration "
+                        ".json (the same keys as the Calibrate tab's Save .json). "
+                        "The GUI does not use this; it is for running a job "
+                        "by hand, e.g. through midas_gui.replay_cli.")
     return p
+
+
+def write_result_json(result, path) -> None:
+    """The Calibrate tab's Save .json content, without the GUI."""
+    d = {k: v for k, v in vars(result).items()
+         if not k.startswith("_") and not hasattr(v, "numpy")}
+    d.pop("residual_corr_map", None); d.pop("iter_history", None)
+    Path(path).write_text(json.dumps(d, indent=2, default=str))
 
 
 def main(argv=None) -> int:
@@ -161,6 +174,9 @@ def main(argv=None) -> int:
         import pickle
         with open(job_dir / RESULT_PKL, "wb") as fh:
             pickle.dump(result, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        if args.write_json:
+            write_result_json(result, args.write_json)
+            print(f"[calibrate] wrote {args.write_json}", flush=True)
         return 0
     except Exception:
         print(traceback.format_exc(), flush=True)

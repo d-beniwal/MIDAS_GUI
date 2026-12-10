@@ -36,6 +36,12 @@ the single-``/workspace``-blob v1/v2 layout):
     ``append_integration_attempt``. Calibration attempts also contain an
     ``uncertainty`` tree: reported sigmas/flags and, when computed, the original
     covariance, its parameter ordering/units and the final fitted observations.
+    Calibration and integration attempts written by this version also contain
+    a ``cli`` tree: the exact command the GUI ran (calibration) or the
+    equivalent headless command (integration), plus any input that existed
+    only in memory, so the attempt can be re-run from a shell
+    (``python -m midas_gui.replay_cli``). See ``cli_record.py``. Attempts from
+    older files have no ``cli`` tree; :func:`read_attempt_cli` returns ``{}``.
 
 Every mutating write (``write_gui_workspace`` and the three
 ``append_*_attempt`` functions) builds its new content in a sibling
@@ -476,7 +482,13 @@ def sanitize_result_dict(result) -> Optional[dict]:
     if result is None:
         return None
     return {k: _jsonable(v) for k, v in vars(result).items()
-            if not hasattr(v, "numpy")}
+            if not hasattr(v, "numpy") and k not in _NOT_RESULT_FIELDS}
+
+
+#: Attributes the GUI attaches to a result object that are not part of the
+#: result. ``_cli_record`` holds the input arrays of the run; it is written to
+#: the attempt's ``cli`` tree instead (see ``cli_record.py``).
+_NOT_RESULT_FIELDS = frozenset({"_cli_record"})
 
 
 def _write_array(group, name, arr):
@@ -558,7 +570,17 @@ def read_calib_attempt_panel_shifts(project_path, ref: str) -> Optional[np.ndarr
 def append_calibration_attempt(project_path, panel_key, *, cfg, result, loader_state,
                                 mask_is_file_backed: bool = False,
                                 results: Optional[dict] = None,
-                                extra: Optional[dict] = None) -> str:
+                                extra: Optional[dict] = None,
+                                cli_record=None) -> str:
+    """Append one calibration attempt. ``cli_record`` (a
+    ``cli_record.CliRecord``) defaults to the one ``CalibrationWorker``
+    attaches to the result as ``_cli_record``. A result with none (a manual
+    d-spacing fit runs inside the GUI) gets an explicit "unavailable" record."""
+    from midas_gui import cli_record as _cli
+    if cli_record is None:
+        cli_record = getattr(result, "_cli_record", None) or _cli.CliRecord.unavailable(
+            "calibrate", "This calibration ran inside the GUI (not through "
+            "midas_gui.calib_cli), so there is no command that reproduces it.")
     cfg_copy = dict(cfg or {})
     mask = cfg_copy.pop("mask", None)
     embed_mask = mask is not None and not mask_is_file_backed
@@ -590,6 +612,7 @@ def append_calibration_attempt(project_path, panel_key, *, cfg, result, loader_s
         att.attrs["timestamp_utc"] = metadata["timestamp_utc"]
         att.attrs["pipeline"] = str(cfg_copy.get("mode") or "")
         _write_uncertainty_tree(att.create_group("uncertainty"), uncertainty)
+        _cli.write_cli(att.file, att, cli_record)
         # provenance_history: same convention/schema as the new zarr cake
         # output (see midas_gui/provenance.py) — lets tooling from the
         # mpe_wf_saxs_waxs convergence read either project's outputs the
@@ -780,6 +803,26 @@ def read_attempt(project_path, ref: str) -> dict:
     ``append_*_attempt`` / ``list_attempts``/``list_mask_attempts``)."""
     with h5py.File(str(project_path), "r") as f:
         return json.loads(f[ref.lstrip("/")]["metadata"][()])
+
+
+def read_attempt_cli(project_path, ref: str) -> dict:
+    """The attempt's command record (``commands``, ``argvs``, ``exactness``,
+    ``notes``, ``files``, ...) or ``{}`` for an attempt saved before command
+    records existed. See ``cli_record.read_cli``."""
+    from midas_gui.cli_record import read_cli
+    with h5py.File(str(project_path), "r") as f:
+        return read_cli(f.get(ref.lstrip("/")))
+
+
+def extract_attempt_cli(project_path, ref: str, out_dir) -> dict:
+    """Extract the attempt's stored inputs into ``out_dir`` and return the
+    runnable commands (see ``cli_record.extract_cli``)."""
+    from midas_gui.cli_record import extract_cli
+    with h5py.File(str(project_path), "r") as f:
+        grp = f.get(ref.lstrip("/"))
+        if grp is None:
+            raise KeyError(f"no attempt at {ref}")
+        return extract_cli(grp, out_dir)
 
 
 def read_attempt_results(project_path, ref: str) -> dict:
@@ -1013,7 +1056,8 @@ def append_integration_attempt(project_path, panel_key, *, inputs, finished_payl
                                 calibration_snapshot=None, calib_attempt_ref=None,
                                 mask=None, mask_is_file_backed: bool = False,
                                 extra: Optional[dict] = None,
-                                environment: Optional[dict] = None) -> str:
+                                environment: Optional[dict] = None,
+                                cli_record=None) -> str:
     """Append one integration attempt to ``/analysis/integrate/<panel_key>``.
 
     ``environment`` lets a caller supply a pre-computed
@@ -1058,6 +1102,9 @@ def append_integration_attempt(project_path, panel_key, *, inputs, finished_payl
             att.attrs["calib_attempt_ref"] = calib_attempt_ref
         if embed_mask:
             _write_array(att, "mask", mask)
+        from midas_gui import cli_record as _cli
+        _cli.write_cli(att.file, att, cli_record or _cli.CliRecord.unavailable(
+            "integrate", "No command was recorded for this integration run."))
 
         res_grp = att.create_group("results")
         if profiles is not None:

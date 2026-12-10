@@ -1541,11 +1541,43 @@ class ProjectHistoryDialog(QtWidgets.QDialog):
         layout.addWidget(splitter)
 
         btns = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        self._copy_cmd_btn = btns.addButton("Copy command",
+                                            QtWidgets.QDialogButtonBox.ActionRole)
+        self._copy_cmd_btn.setToolTip(
+            "Copy the command recorded with this attempt: the one the GUI ran, "
+            "or the equivalent headless one.")
+        self._copy_cmd_btn.setEnabled(False)
+        self._copy_cmd_btn.clicked.connect(self._copy_command)
+        self._commands: list = []
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
 
         if rows:
             self._table.selectRow(0)
+
+    def _copy_command(self) -> None:
+        if self._commands:
+            QtWidgets.QApplication.clipboard().setText("\n".join(self._commands))
+
+    def _cli_text(self, ref: str) -> str:
+        """The attempt's command record as text, or a line saying it has none
+        (an attempt saved by an older midas-gui)."""
+        from . import project as _project
+        import shlex
+        rec = _project.read_attempt_cli(self._project_path, ref)
+        self._commands = list(rec.get("commands") or [])
+        self._copy_cmd_btn.setEnabled(bool(self._commands))
+        if not rec:
+            return ("# Command: none recorded (this attempt was saved by an older "
+                    "midas-gui).\n\n")
+        lines = [f"# Command ({rec.get('exactness', '?')}):"]
+        lines += self._commands or ["# (no command)"]
+        lines += [f"# note: {n}" for n in rec.get("notes") or []]
+        if self._commands:
+            lines.append("# Re-run from this project: python -m midas_gui.replay_cli "
+                         f"{shlex.quote(str(self._project_path))} {ref} "
+                         "--out <folder> --run")
+        return "\n".join(lines) + "\n\n# Recorded parameters:\n"
 
     def _on_selection_changed(self) -> None:
         selected = self._table.selectionModel().selectedRows()
@@ -1555,11 +1587,19 @@ class ProjectHistoryDialog(QtWidgets.QDialog):
         row = self._rows[selected[0].row()]
         from . import project as _project
         try:
+            head = ""
+            self._commands = []
+            self._copy_cmd_btn.setEnabled(False)
             if row["ref"] == _project.SOLVE_CELL_REF:
                 meta = _project.solve_cell_metadata(self._project_path)
             else:
                 meta = _project.read_attempt(self._project_path, row["ref"])
-            self._detail.setPlainText(json.dumps(meta, indent=2, default=str))
+                if row["kind"] in ("Calibrate", "Batch Integrate"):
+                    try:
+                        head = self._cli_text(row["ref"])
+                    except Exception as e:     # never hide the metadata
+                        head = f"# Command: could not be read ({e})\n\n"
+            self._detail.setPlainText(head + json.dumps(meta, indent=2, default=str))
         except Exception as e:
             self._detail.setPlainText(f"Could not read this attempt's metadata:\n{e}")
 

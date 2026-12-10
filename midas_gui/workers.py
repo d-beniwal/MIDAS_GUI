@@ -1947,7 +1947,7 @@ def _pythonpath_with_repo_root(existing: str = "") -> str:
 
 
 def _write_calib_job(job_dir: Path, mode: str, image, dark, cfg: dict,
-                     bright=None, background=None, bright_mode: str = "divide") -> None:
+                     bright=None, background=None, bright_mode: str = "divide") -> tuple:
     """Write ``calib_job.json``/``calib_job.npz`` into ``job_dir`` for
     ``calib_cli.py`` to read — the subprocess hand-off of everything
     ``CalibrationWorker`` used to pass straight to ``calib.run_pipeline`` in
@@ -1964,6 +1964,7 @@ def _write_calib_job(job_dir: Path, mode: str, image, dark, cfg: dict,
         if arr is not None:
             arrays[name] = arr
     np.savez(job_dir / calib_cli.JOB_NPZ, **arrays)
+    return job, arrays
 
 
 class CalibrationWorker(QtCore.QObject):
@@ -2009,6 +2010,9 @@ class CalibrationWorker(QtCore.QObject):
         self._job_dir: Optional[Path] = None
         self._stdout_buf = ""
         self._log_lines: list = []
+        #: Exact command + job inputs (cli_record.CliRecord), attached to the
+        #: result as ``_cli_record`` so the project attempt can store it.
+        self.cli_record = None
 
     def isRunning(self) -> bool:
         return self._proc is not None and self._proc.state() != QtCore.QProcess.NotRunning
@@ -2025,9 +2029,10 @@ class CalibrationWorker(QtCore.QObject):
         job_dir = Path(self._cfg.get("scratch_dir") or
                        tempfile.mkdtemp(prefix="midas_calib_job_"))
         try:
-            _write_calib_job(job_dir, self._mode, self._image, self._dark, self._cfg,
-                             bright=self._bright, background=self._background,
-                             bright_mode=self._bright_mode)
+            job, arrays = _write_calib_job(
+                job_dir, self._mode, self._image, self._dark, self._cfg,
+                bright=self._bright, background=self._background,
+                bright_mode=self._bright_mode)
         except Exception:
             msg = traceback.format_exc()
             QtCore.QTimer.singleShot(0, lambda: self.failed.emit(msg))
@@ -2066,7 +2071,14 @@ class CalibrationWorker(QtCore.QObject):
         proc.finished.connect(self._on_process_finished)
         proc.errorOccurred.connect(self._on_process_error)
         self._proc = proc
-        proc.start(sys.executable, ["-m", "midas_gui.calib_cli", "--job-dir", str(job_dir)])
+        args = ["-m", "midas_gui.calib_cli", "--job-dir", str(job_dir)]
+        try:
+            from midas_gui.cli_record import calibration_record
+            self.cli_record = calibration_record([sys.executable] + args, job_dir, job, arrays)
+            self.cli_record.cwd = str(PROJECT_ROOT)
+        except Exception:
+            self.cli_record = None    # best-effort; never blocks the run
+        proc.start(sys.executable, args)
 
     def _on_stdout(self):
         data = bytes(self._proc.readAllStandardOutput()).decode("utf-8", errors="replace")
@@ -2104,6 +2116,11 @@ class CalibrationWorker(QtCore.QObject):
         except Exception:
             self.failed.emit(traceback.format_exc())
             return
+        if self.cli_record is not None:
+            try:
+                result._cli_record = self.cli_record
+            except Exception:
+                pass
         self.finished.emit(result)
 
 
