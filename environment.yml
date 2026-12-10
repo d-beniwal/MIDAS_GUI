@@ -133,7 +133,7 @@ dependencies:
     - "midas-calibrate-v2==0.24.0"
     - "midas-integrate-v2==0.9.0"
     - "midas-calibrate==0.6.0"
-    - "midas-hkls==0.16.0"
+    - "midas-hkls==0.17.1"
     - "midas-distortion==0.2.0"
     - "midas-pdf==0.4.0"          # public PyPI package (replaces the old midas_gui/_vendor
                                   # copy — see pdf_backend.py); Faber-Ziman PDF reduction
@@ -159,7 +159,7 @@ dependencies:
     # midas-saxs>=0.1.0 -> midas-transforms>=0.10.0 -> midas-stress>=0.11.0.
     - "midas-saxs==0.2.0"
     - "midas-transforms==0.12.0"
-    - "midas-stress==0.15.0"
+    - "midas-stress==0.16.0"
     # zarr held at 2.18.7 (NOT the zarr 3.x line) on purpose: midas-integrate,
     # midas-peakfit, and midas-zipper all declare `zarr<3` in their own
     # requires-dist, and 2.18.7 is already the newest 2.x release on PyPI as
@@ -195,12 +195,16 @@ dependencies:
     # to_conventional -- is confirmed present and working in both. No numba
     # dependency at all (confirmed via pyproject.toml + source grep), and its
     # numpy>=1.20/torch>=2.0 floors are already satisfied by the pins above.
-    # 2026-11-11: pinned to 0.9.0, which is what the verified env runs (the
-    # old note about an unreleased perf_solve_cell build is obsolete; PyPI's
-    # 0.9.1/0.10.0 lack ingest's max_workers kwarg, which solve_cell/
-    # pipeline.py feature-detects, so ingest simply runs serially). 0.10.0
-    # would also need midas-hkls>=0.17.0 / midas-stress>=0.16.0 -- not taken.
-    - "midas-defect==0.9.0"
+    # 2026-12-02: bumped to 0.10.0 with midas-hkls 0.17.1 / midas-stress 0.16.0 (its floors:
+    # >=0.17.0 / >=0.16.0; all three install without moving any other pin). The
+    # perf_solve_cell work (our ingest max_workers / vectorised hot loops) was merged
+    # into MIDAS master (PR #76), but PyPI's 0.10.0 wheel was cut before that and
+    # lacks ingest's max_workers kwarg. solve_cell/pipeline.py feature-detects it
+    # by signature, so a PyPI install runs ingest serially and a source install of
+    # MIDAS master (packages/midas_defect, commit 8e669cec or later) gets the
+    # parallel path with bit-identical output. Switch to the next PyPI release
+    # once it carries max_workers.
+    - "midas-defect==0.10.0"
     # midas-defect's own direct dependencies (pulled in transitively) --
     # pinned explicitly for the same reproducibility reason as the block above.
     # 2026-10-23: ddd/index/invert already at PyPI latest; diffract bumped

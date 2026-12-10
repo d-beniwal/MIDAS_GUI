@@ -534,9 +534,9 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
     # its own internal subtract_background calls, so no pool nests inside
     # another.
     max_workers = int(blob_cfg.get("max_workers", 1))
-    # master's midas-defect (0.9.1) predates the max_workers kwarg (only the
-    # perf_solve_cell build has it) -- forward it only when supported, so an
-    # older install runs serially instead of raising TypeError.
+    # max_workers is in MIDAS master's midas-defect (PR #76) but not in the
+    # PyPI 0.9.x/0.10.0 wheels -- forward it only when supported, so a
+    # PyPI install runs serially instead of raising TypeError.
     import inspect
     def _mw(fn):
         return {"max_workers": max_workers} if "max_workers" in inspect.signature(fn).parameters else {}
