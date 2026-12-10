@@ -3655,42 +3655,73 @@ class CalibrationTab(QtWidgets.QWidget):
         d = {k: v for k, v in vars(self._result).items()
              if not k.startswith("_") and not hasattr(v, "numpy")}
         d.pop("residual_corr_map", None); d.pop("iter_history", None)
-        panel_u = getattr(self._result, "_panel_unpacked", None)
-        ps_note = ""
-        if panel_u and d.get("panel_layout"):
-            # Re-write the shifts sidecar next to wherever this JSON actually
-            # lands — d["panel_shifts_path"] may still point at the tempfile
-            # calib._attach_panel_result fell back to when no Output folder
-            # was set during Fit, which is not guaranteed to persist or to
-            # travel with this file. Same convention as MIDAS's own
-            # write_v1_paramstest: <stem>_panelshifts.txt beside the file
-            # that describes the instrument. Best-effort: a result restored
-            # from a project attempt carries a JSON round-tripped (string,
-            # not tensor) ``_panel_unpacked``, which this can't rewrite from
-            # — fall back to whatever panel_shifts_path is already on the
-            # result (already resolved to a real file by the project-open
-            # flow in that case) rather than failing the whole save.
-            try:
-                from midas_calibrate_v2.compat.to_v1 import write_panel_shifts_file
-                ps_path = Path(path).with_name(Path(path).stem + "_panelshifts.txt")
-                write_panel_shifts_file(panel_u, ps_path)
-                d["panel_shifts_path"] = str(ps_path)
-                ps_note = f"\npanel shifts saved: {ps_path}"
-                self._log.append(f"Panel shifts saved: {ps_path}")
-            except Exception:
-                import traceback
-                self._log.append(f"Panel shifts save error (kept existing "
-                                  f"panel_shifts_path):\n{traceback.format_exc()}")
-        # Same sidecar convention for the residual map; a stale or rejected
-        # path is not written at all (helpers.geometry_fields_from_file reads
-        # this key back and resolves it beside the JSON if the folder moves).
-        d["residual_corr_bin_path"] = self._residual_map_beside(path)
+        # Every file the geometry depends on goes beside the JSON, under its
+        # stem, and the JSON names those copies (see _write_sidecars).
+        side = self._write_sidecars(path)
+        d.update(side)
         Path(path).write_text(json.dumps(d, indent=2, default=str))
         self._log.append(f"Saved: {path}")
         if not self._agent_mode:
             QtWidgets.QMessageBox.information(
-                self, "Saved", f"calibration.json saved:\n{path}{ps_note}")
+                self, "Saved", f"calibration.json saved:\n{path}"
+                + self._sidecar_note(side))
         return path
+
+    def _write_sidecars(self, out_path) -> dict:
+        """Write the files a saved calibration depends on beside ``out_path``
+        and return ``{"panel_shifts_path", "residual_corr_bin_path"}`` (None
+        for what the result does not have).
+
+        * ``<stem>_panelshifts.txt`` (multi-panel results): written from the
+          refined shifts in memory (``_panel_unpacked``, reference module
+          already zeroed); for a result reopened from a project, whose
+          ``_panel_unpacked`` came back as JSON text, the result's existing
+          shifts file is copied instead. A path is returned only for a file
+          that now exists, so a saved geometry never names a missing one.
+        * ``<stem>_residual_corr.bin``: see :meth:`_residual_map_beside`.
+
+        ``<stem>_`` names keep several calibrations saved into one folder
+        from sharing (and overwriting) a single sidecar."""
+        out = {"panel_shifts_path": None,
+               "residual_corr_bin_path": self._residual_map_beside(out_path)}
+        res = self._result
+        if not getattr(res, "panel_layout", None):
+            return out
+        dst = Path(out_path).with_name(Path(out_path).stem + "_panelshifts.txt")
+        panel_u = getattr(res, "_panel_unpacked", None)
+        try:
+            if not panel_u:
+                raise ValueError("no refined shifts in memory")
+            from midas_calibrate_v2.compat.to_v1 import write_panel_shifts_file
+            write_panel_shifts_file(panel_u, dst)
+            out["panel_shifts_path"] = str(dst)
+        except Exception:
+            src = getattr(res, "panel_shifts_path", None)
+            try:
+                if src and Path(str(src)).is_file():
+                    import shutil
+                    if Path(src).resolve() != dst.resolve():
+                        shutil.copyfile(src, dst)
+                    out["panel_shifts_path"] = str(dst)
+            except OSError as e:
+                self._log.append(f"[calibrate] Warning: couldn't copy the panel "
+                                 f"shifts beside {Path(out_path).name} ({e}).")
+        if out["panel_shifts_path"]:
+            self._log.append(f"Panel shifts saved: {out['panel_shifts_path']}")
+        else:
+            self._log.append(
+                "[calibrate] Warning: this multi-panel calibration has no panel "
+                "shifts to save (neither refined values nor a shifts file); the "
+                "saved geometry carries the module grid with zero shifts.")
+        if out["residual_corr_bin_path"]:
+            self._log.append(f"Residual map saved: {out['residual_corr_bin_path']}")
+        return out
+
+    @staticmethod
+    def _sidecar_note(side: dict) -> str:
+        names = [Path(v).name for v in (side.get("panel_shifts_path"),
+                                        side.get("residual_corr_bin_path")) if v]
+        return ("\n\nwith, in the same folder:\n  " + "\n  ".join(names)) if names else ""
 
     def _save_paramstest(self):
         if not self._result:
@@ -3735,72 +3766,30 @@ class CalibrationTab(QtWidgets.QWidget):
         Raises instead of popping an error dialog while in agent mode (see
         ``self._agent_mode``), so the control API's generic exception
         handling in ``GuiController.dispatch`` can report the failure."""
-        panel_u = getattr(self._result, "_panel_unpacked", None)
-        panel_layout = getattr(self._result, "panel_layout", None)
-        # <stem>_panelshifts.txt, not a generic "panel_shifts.txt" — saving
-        # more than one paramstest into the same output folder would
-        # otherwise have every one of them share (and overwrite) a single
-        # sidecar, silently swapping in whichever calibration saved last.
-        ps_path = (Path(out_path).with_name(Path(out_path).stem + "_panelshifts.txt")
-                   if panel_u else None)
-
-        def _gap_str(g, n):
-            # Same uniform-gap expansion as PanelLayout.regular/helpers._apply_panel_fields.
-            vals = g if isinstance(g, (list, tuple)) else [int(g)] * max(int(n) - 1, 0)
-            return " ".join(str(int(v)) for v in vals)
-
-        panel_grid_extra = {}
-        if panel_layout:
-            n_y, n_z = int(panel_layout["n_y"]), int(panel_layout["n_z"])
-            panel_grid_extra = {
-                "NPanelsY": n_y, "NPanelsZ": n_z,
-                "PanelSizeY": int(panel_layout["sy"]), "PanelSizeZ": int(panel_layout["sz"]),
-                "PanelGapsY": _gap_str(panel_layout.get("gap_y", 0), n_y),
-                "PanelGapsZ": _gap_str(panel_layout.get("gap_z", 0), n_z),
-            }
         try:
+            # Sidecars first, beside the paramstest under its stem; the file
+            # then names exactly those copies (see _write_sidecars).
+            side = self._write_sidecars(out_path)
             if tmpl_path:
                 if not Path(tmpl_path).exists():
                     raise FileNotFoundError(f"Template not found: {tmpl_path}")
                 from midas_calibrate_v2.compat.to_v1 import ff_paramstest_from_auto_result
                 ff_paramstest_from_auto_result(self._result, tmpl_path, out_path)
-                # Template's grid/shifts/residual-map lines replaced by the
-                # calibration's, sidecars copied beside (see the helper).
-                # It also replaces (not appends to) the template's ImTransOpt.
-                if panel_u and ps_path:
-                    from midas_calibrate_v2.compat.to_v1 import write_panel_shifts_file
-                    write_panel_shifts_file(panel_u, ps_path)
-                finish_template_paramstest(self._result, out_path,
-                                           panel_shifts_path=ps_path)
+                # Template's grid/shifts/residual-map/ImTransOpt lines replaced
+                # by the calibration's (see the helper).
+                finish_template_paramstest(self._result, out_path, sidecars=side)
                 mode = "from template"
             else:
-                from midas_calibrate.params import CalibrationParams
-                from midas_gui.helpers import write_standalone_paramstest
-                result = self._result
-                extra = dict(panel_grid_extra)
-                rcm = self._residual_map_beside(out_path)
-                if rcm:
-                    extra["ResidualCorrectionMap"] = rcm
-                if ps_path:
-                    extra["PanelShiftsFile"] = str(ps_path)
-                write_standalone_paramstest(result, out_path, extra=extra)
+                from midas_gui.helpers import write_standalone_paramstest, geometry_file_keys
+                write_standalone_paramstest(
+                    self._result, out_path,
+                    extra=geometry_file_keys(self._result, sidecars=side))
                 mode = "standalone"
             self._log.append(f"paramstest.txt saved ({mode}): {out_path}")
-            # Save companion panel_shifts.txt if calibration refined panel shifts
-            ps_saved = ""
-            if panel_u and ps_path:
-                try:
-                    from midas_calibrate_v2.compat.to_v1 import write_panel_shifts_file
-                    write_panel_shifts_file(panel_u, ps_path)
-                    self._log.append(f"Panel shifts saved: {ps_path}")
-                    ps_saved = f"\npanel_shifts.txt: {ps_path}"
-                except Exception:
-                    import traceback
-                    self._log.append(f"Panel shifts save error:\n{traceback.format_exc()}")
             if not self._agent_mode:
                 QtWidgets.QMessageBox.information(
                     self, "Saved",
-                    f"paramstest.txt saved ({mode}):\n{out_path}{ps_saved}")
+                    f"paramstest.txt saved ({mode}):\n{out_path}" + self._sidecar_note(side))
         except Exception as e:
             import traceback
             self._log.append(f"Save paramstest error:\n{traceback.format_exc()}")

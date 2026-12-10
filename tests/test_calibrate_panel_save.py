@@ -446,3 +446,59 @@ def test_saved_paramstest_carries_one_panel_grid_and_beside_sidecars(
     assert out.with_name("geom_residual_corr.bin").is_file()
     if with_template:
         assert k["RingThresh"] == ["1 80"]           # the rest is carried
+
+
+@pytest.mark.parametrize("fmt", ["json", "paramstest", "paramstest_template"])
+@pytest.mark.parametrize("restored", [False, True])
+def test_every_save_puts_all_sidecars_in_the_calibration_folder(
+        app, tmp_path, fmt, restored):
+    """Whatever the save format, and whether the result is fresh from Fit or
+    reopened from a project (whose _panel_unpacked comes back as JSON text and
+    whose files sit in the project's own folders), the panel shifts and the
+    residual map land beside the saved calibration under its stem, and the
+    saved file names those copies — never the scratch/project originals."""
+    pytest.importorskip("midas_calibrate_v2")
+    from midas_gui.tab_calibrate import CalibrationTab
+
+    src = tmp_path / "project_panel_shifts"
+    src.mkdir()
+    src_ps = src / "attempt3_panelshifts.txt"
+    src_ps.write_text("0 0 0 0 0 0\n1 0.3 0.4 -0.002 -1.5 0\n")
+    src_rcm = src / "attempt3_residual_corr.bin"
+    src_rcm.write_bytes(np.zeros(2048 * 2048, dtype=np.float64).tobytes())
+
+    res = _panel_result(str(src_ps))
+    res.residual_corr_bin_path = str(src_rcm)
+    res.residual_corr_map = object()
+    res.im_trans = []
+    if restored:
+        res._panel_unpacked = json.dumps(
+            {k: v.tolist() for k, v in res._panel_unpacked.items()})
+    tpl = None
+    if fmt == "paramstest_template":
+        tpl = tmp_path / "template.txt"
+        tpl.write_text("RingThresh 1 80\nPanelShiftsFile old.txt\n")
+
+    out_dir = tmp_path / "saved"
+    out_dir.mkdir()
+    out = out_dir / ("cal.json" if fmt == "json" else "cal.txt")
+    tab = CalibrationTab()
+    tab._agent_mode = True
+    tab._result = res
+    if fmt == "json":
+        tab._save_json_to(str(out))
+        saved = json.loads(out.read_text())
+        ps, rcm = saved["panel_shifts_path"], saved["residual_corr_bin_path"]
+    else:
+        tab._save_paramstest_to(str(out), str(tpl) if tpl else None)
+        k = _keys(out)
+        ps, rcm = k["PanelShiftsFile"][0], k["ResidualCorrectionMap"][0]
+
+    assert ps == str(out_dir / "cal_panelshifts.txt")
+    assert rcm == str(out_dir / "cal_residual_corr.bin")
+    assert sorted(p.name for p in out_dir.iterdir()) == sorted(
+        [out.name, "cal_panelshifts.txt", "cal_residual_corr.bin"])
+    rows = (out_dir / "cal_panelshifts.txt").read_text().split("\n")
+    assert len([r for r in rows if r.strip()]) == 2
+    # Originals untouched.
+    assert src_ps.is_file() and src_rcm.is_file()

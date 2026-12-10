@@ -3229,7 +3229,7 @@ _GEOMETRY_FILE_KEYS = ("NPanelsY", "NPanelsZ", "PanelSizeY", "PanelSizeZ",
                        "ResidualCorrectionMap")
 
 
-def finish_template_paramstest(result, path, *, panel_shifts_path=None) -> None:
+def finish_template_paramstest(result, path, *, sidecars: Optional[dict] = None) -> None:
     """Complete a paramstest written by ``ff_paramstest_from_auto_result``.
 
     That writer carries every template line it does not replace, which
@@ -3244,12 +3244,12 @@ def finish_template_paramstest(result, path, *, panel_shifts_path=None) -> None:
 
     A template's module grid is kept only when the calibration has none (it
     then describes the detector, with zero shifts); its shifts never are.
-    ``panel_shifts_path``: a shifts sidecar the caller already wrote (the
-    Calibrate tab writes it from the in-memory refined shifts).
+    ``sidecars``: ``{"panel_shifts_path", "residual_corr_bin_path"}`` the
+    caller already wrote beside ``path`` (the Calibrate tab writes the shifts
+    from the in-memory refined values); default: copy the result's files.
     """
-    sidecars = copy_geometry_sidecars(result, path)
-    if panel_shifts_path:          # a sidecar the caller already wrote itself
-        sidecars["panel_shifts_path"] = str(panel_shifts_path)
+    if sidecars is None:
+        sidecars = copy_geometry_sidecars(result, path)
     keys = geometry_file_keys(result, sidecars=sidecars)
     drop = {"PanelShiftsFile", "ResidualCorrectionMap"} | set(keys)
     p = Path(path)
