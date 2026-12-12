@@ -20,6 +20,10 @@ import numpy as np
 import pyqtgraph as pg
 import pyvista as pv
 from PyQt5 import QtCore, QtWidgets
+
+# Hold every started QThread until it has really exited (see thread_keepalive).
+from midas_gui import thread_keepalive as _thread_keepalive
+_thread_keepalive.install()
 from pyvistaqt import QtInteractor
 
 from midas_gui.plot_limits import limit_to_data

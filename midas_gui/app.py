@@ -18,6 +18,10 @@ import midas_gui._paths  # noqa: F401  (KMP_DUPLICATE_LIB_OK env var)
 from midas_gui import __version__
 from PyQt5 import QtCore, QtGui, QtWidgets
 
+# Hold every started QThread until it has really exited (see thread_keepalive).
+from midas_gui import thread_keepalive as _thread_keepalive
+_thread_keepalive.install()
+
 # ── Crash diagnostics ─────────────────────────────────────────────────────────
 # On Windows a startup error (or an exception raised inside a Qt slot — which
 # PyQt5 turns into a hard abort) makes the window "pop up and die" with no visible
@@ -1817,6 +1821,9 @@ class MainWindow(QtWidgets.QMainWindow):
         costs milliseconds and cannot go stale.
         """
         threads = self._live_threads()
+        from midas_gui import thread_keepalive
+        threads += [t for t in thread_keepalive.live_threads()
+                    if not any(t is x for x in threads)]   # parked: dropped while running
         for th in threads:                       # ask everyone to stop first
             try:
                 if th.isRunning():

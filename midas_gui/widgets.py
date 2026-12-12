@@ -20,6 +20,10 @@ from typing import Optional
 
 import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
+
+# Hold every started QThread until it has really exited (see thread_keepalive).
+from midas_gui import thread_keepalive as _thread_keepalive
+_thread_keepalive.install()
 import pyqtgraph as pg
 
 from midas_gui.constants import (COLORMAPS, DISTORTION_NAMES, DEFAULT_COLORMAP,
@@ -5747,19 +5751,12 @@ class DataLoaderPanel(QtWidgets.QWidget):
             return
         from midas_gui.workers import StreamPreviewWorker
         # Deliberately unparented (no parent=self): a QThread parented to a
-        # QWidget is destroyed the instant that widget is (Qt's normal
-        # parent-owns-children cascade) — including while it's still
-        # running, which is a fatal "QThread: Destroyed while thread is
-        # still running" abort, not a graceful stop. PyQt keeps a *running*
-        # QThread's wrapper alive on its own even with no parent and no
-        # remaining Python reference (specifically to prevent this), so the
-        # explicit self._preview_worker reference below plus the finished/
-        # failed slots dropping it are enough for correct cleanup once it's
-        # actually done — regardless of what happens to this panel/its
-        # owning tab in the meantime. Found via a real crash: constructing
-        # any BatchTab starts a preview read of the nickel-standard default
-        # path, and a parented worker aborted the process whenever a test
-        # finished before that (normally fast, but not instant) read did.
+        # QWidget is destroyed the instant that widget is, even while it is
+        # still running -- a fatal "QThread: Destroyed while thread is still
+        # running" abort. Dropping ``self._preview_worker`` from the
+        # ``finished`` slot below is safe: that signal is emitted from inside
+        # run(), but ``thread_keepalive`` (installed at import of this
+        # module) parks a still-running QThread instead of destroying it.
         worker = StreamPreviewWorker(
             cfg, self._preview_sum_n, dark=self.dark(), bright=self.bright(),
             background=self.background(), bright_mode=self.bright_mode())

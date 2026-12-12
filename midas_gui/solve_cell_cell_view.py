@@ -15,6 +15,10 @@ from typing import Optional, Sequence
 import numpy as np
 import pyvista as pv
 from PyQt5 import QtCore, QtWidgets
+
+# Hold every started QThread until it has really exited (see thread_keepalive).
+from midas_gui import thread_keepalive as _thread_keepalive
+_thread_keepalive.install()
 from pyvistaqt import QtInteractor
 
 from midas_gui import style as S
