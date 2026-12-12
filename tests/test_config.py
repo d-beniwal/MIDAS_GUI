@@ -4,7 +4,15 @@ import os
 import subprocess
 import sys
 
+import pytest
 from midas_gui import settings
+
+
+@pytest.fixture(autouse=True)
+def _platform_config_paths(monkeypatch):
+    """These tests redirect the config dir through XDG_CONFIG_HOME / sys.platform;
+    the suite-wide MIDAS_GUI_CONFIG_DIR override (conftest.py) would shadow that."""
+    monkeypatch.delenv("MIDAS_GUI_CONFIG_DIR", raising=False)
 
 
 # ── settings unit tests (no Qt) ──────────────────────────────────────────────

@@ -127,7 +127,14 @@ BUNDLED_PROFILES = {
 
 # ── location ─────────────────────────────────────────────────────────────────
 def _config_base_dir() -> Path:
-    """Per-OS config base directory, chosen without any Qt dependency."""
+    """Per-OS config base directory, chosen without any Qt dependency.
+
+    ``MIDAS_GUI_CONFIG_DIR`` overrides it entirely (profiles live directly
+    under it). The test suite uses this so results never depend on the
+    developer's own saved profiles."""
+    override = os.environ.get("MIDAS_GUI_CONFIG_DIR")
+    if override:
+        return Path(override)
     if sys.platform.startswith("win"):
         base = os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")
     elif sys.platform == "darwin":

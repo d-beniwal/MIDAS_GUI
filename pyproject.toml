@@ -263,4 +263,7 @@ addopts = "-ra -q --basetemp=.scratch"
 # process that already holds Qt/pyqtgraph state segfaults the children (see
 # .context/DECISIONS.md 2026-11-15), so the mark is inert here. Registering it
 # keeps the 78 files that carry it from emitting PytestUnknownMarkWarning.
-markers = ["forked: run in a forked subprocess (inert unless pytest-forked is installed)"]
+markers = [
+    "forked: run in a forked subprocess (inert unless pytest-forked is installed)",
+    "isolated: run this file in its own process (tests/run_suite.py); automatic for any file that touches widget code, this forces it for the rest",
+]

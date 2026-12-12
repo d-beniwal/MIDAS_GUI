@@ -109,6 +109,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Baseline for the dirty-check timer below — an untouched, freshly
         # built window must never report itself as having unsaved changes.
         self._last_saved_hash = self._hash_workspace_state(self._serialize_workspace()[0])
+        self._arm_startup_rebaseline()
 
         # Periodic, cheap (no sidecar file I/O — see _serialize_workspace)
         # dirty-state check driving the window-title "*" / Close-confirm
@@ -1260,6 +1261,42 @@ class MainWindow(QtWidgets.QMainWindow):
     def _set_workspace_dirty(self, dirty: bool) -> None:
         self._workspace_dirty = dirty
         self.setWindowModified(dirty)
+
+    #: Startup loads (the default sample stack) finish after the baseline hash is
+    #: taken and move derived fields (beam centre, intensity limits), which would
+    #: make an untouched window report unsaved changes a moment after launch. So
+    #: for the first few seconds, once the state has stopped changing for a
+    #: moment, adopt it as the baseline. Edits after that are the user's.
+    _STARTUP_SETTLE_WINDOW_MS = 3000
+    _STARTUP_SETTLE_POLL_MS = 100
+    _STARTUP_SETTLE_QUIET_TICKS = 4     # ~400 ms without any change
+
+    def _arm_startup_rebaseline(self) -> None:
+        self._startup_clock = QtCore.QElapsedTimer()
+        self._startup_clock.start()
+        self._startup_last_hash = self._last_saved_hash
+        self._startup_quiet_ticks = 0
+        self._startup_settle_timer = QtCore.QTimer(self)
+        self._startup_settle_timer.setInterval(self._STARTUP_SETTLE_POLL_MS)
+        self._startup_settle_timer.timeout.connect(self._startup_settle_tick)
+        self._startup_settle_timer.start()
+
+    def _startup_settle_tick(self) -> None:
+        if self._startup_clock.elapsed() > self._STARTUP_SETTLE_WINDOW_MS:
+            self._startup_settle_timer.stop()
+            return
+        state, _errors = self._serialize_workspace(quiet=True)
+        h = self._hash_workspace_state(state)
+        if h != self._startup_last_hash:
+            self._startup_last_hash = h
+            self._startup_quiet_ticks = 0
+            return
+        self._startup_quiet_ticks += 1
+        if self._startup_quiet_ticks >= self._STARTUP_SETTLE_QUIET_TICKS:
+            self._startup_settle_timer.stop()
+            if h != self._last_saved_hash:
+                self._last_saved_hash = h
+                self._set_workspace_dirty(False)
 
     def _check_workspace_dirty(self) -> None:
         """QTimer tick: cheap hash-diff against the last saved/loaded state

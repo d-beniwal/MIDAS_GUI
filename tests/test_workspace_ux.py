@@ -17,6 +17,13 @@ import pytest
 from midas_gui import project, settings
 
 
+@pytest.fixture(autouse=True)
+def _platform_config_paths(monkeypatch):
+    """These tests redirect the config dir through XDG_CONFIG_HOME / sys.platform;
+    the suite-wide MIDAS_GUI_CONFIG_DIR override (conftest.py) would shadow that."""
+    monkeypatch.delenv("MIDAS_GUI_CONFIG_DIR", raising=False)
+
+
 # ── settings.py: recent-files store (no Qt) ──────────────────────────────────
 def test_record_and_get_recent_roundtrip(tmp_path, monkeypatch):
     import sys
@@ -133,7 +140,14 @@ def no_modal_dialogs(monkeypatch):
 
 def test_fresh_window_is_not_dirty(win):
     """A just-built window must never report unsaved changes (the baseline
-    hash is computed once, right after _build_ui — see MainWindow.__init__)."""
+    hash is computed once, right after _build_ui, then re-taken once the
+    startup loads have settled — see MainWindow.__init__/_arm_startup_rebaseline)."""
+    import time
+    from PyQt5 import QtWidgets
+    t0 = time.time()
+    while win._startup_settle_timer.isActive() and time.time() - t0 < 8:
+        QtWidgets.QApplication.processEvents(); time.sleep(0.02)
+    assert not win._startup_settle_timer.isActive()
     win._check_workspace_dirty()
     assert win._workspace_dirty is False
     assert win.isWindowModified() is False
