@@ -207,6 +207,7 @@ def test_hydra_calib_page_wiring_and_pick_isolation(app, fixture_available, tmp_
     # The synthetic fixture's ps_ge{1..4}.txt files share one nominal BC by
     # design; give each panel a distinct seed value here to prove the shared
     # checkbox above didn't also link the VALUE fields.
+    page._all_same.setChecked(False)   # default-on: would copy the active panel's seed to all
     for n in (1, 2, 3, 4):
         page._cards[n]._seed_bcy.setValue(100.0 + n)
     bcs = {n: page._cards[n]._seed_bcy.value() for n in (1, 2, 3, 4)}

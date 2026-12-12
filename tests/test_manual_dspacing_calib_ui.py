@@ -504,7 +504,7 @@ def test_limits_column_is_shaped_per_calibrant_kind(app):
                for n in ("Lsd", "BC_y", "ty", "wavelength_A", "distortion"))
     # The row is named once, in the table's column 0 — the window cell used
     # to caption itself as well, and that second copy set the card's width.
-    assert tab._param_table.row_name_lbls["distortion"].text() == "Distortion"
+    assert tab._param_table.row_name_lbls["distortion"].text() == "Distortion ▸"
     # The crystalline tilt window is one value for ty AND tz, so the row
     # says so rather than appearing to bound ty alone.
     assert tab._limit_name_lbls["ty"].text() == ""
@@ -987,7 +987,9 @@ def test_each_parameter_reads_on_one_line(app):
 
     # Residual map is an output, not a fit parameter, so it stays below.
     bottom_rows = _grid_rows(tab._refine_grid_bottom)
-    assert bottom_rows[0] == [tab._build_rc]
+    # (it shares its row with the fit-η-bin control, which is also an input
+    # to the fit, not an output).
+    assert bottom_rows[0][0] == tab._build_rc
 
 
 def _row_of(w):

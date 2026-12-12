@@ -308,9 +308,12 @@ def test_switching_pipeline_refreshes_the_note(tab):
     assert "around the Frozen-point result" in tab._limits_note.text()
 
 
-def test_both_calibration_pages_offer_only_the_three_pipelines(tab):
-    expected = ["one_shot", "frozen_point", "frozen_point_one_shot"]
-    for page in (tab, tab._hydra_page):
+def test_calibration_pages_offer_only_the_expected_pipelines(tab):
+    three = ["one_shot", "frozen_point", "frozen_point_one_shot"]
+    # The single-detector page also offers the multi-panel (tiled detector)
+    # pipeline; the Hydra page is the original three.
+    for page, expected in ((tab, three + ["tiled_panels"]),
+                           (tab._hydra_page, three)):
         combo = page._pipeline
         assert [combo.itemData(i) for i in range(combo.count())] == expected
         assert combo.currentData() == "one_shot"

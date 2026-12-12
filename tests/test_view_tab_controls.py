@@ -146,12 +146,19 @@ def test_accurate_is_off_by_default(tab):
     assert tab._pristine["rad_accurate"] is False
 
 
-def test_toggling_accurate_reintegrates_when_auto_is_on(framed):
+def test_accurate_and_auto_are_mutually_exclusive_and_accurate_runs_on_demand(framed):
+    """Accurate is the heavy engine pipeline: ticking it clears Auto and does
+    NOT re-fire on its own; it runs when Integrate is pressed."""
     card = framed._geom_card
     framed._rad_auto.setChecked(True)
     card._calib_ctx_cache.clear()
     framed._rad_accurate.setChecked(True)
+    assert not framed._rad_auto.isChecked()
+    assert _kernels(card) == []                      # nothing integrated yet
+    framed._rad_btn.click()
     assert _kernels(card) == [_accurate_kernel_at(framed._rad_r_bin.value())]
+    framed._rad_auto.setChecked(True)                # and the exclusion goes both ways
+    assert not framed._rad_accurate.isChecked()
     framed._rad_auto.setChecked(False)
 
 
@@ -533,11 +540,11 @@ def _load_frames(tab, n, size):
     tab._on_loader_data()
 
 
-def test_manual_levels_survive_next_prev_but_reset_on_a_new_load(tab):
-    """A manually-dragged color-scale window must stay put across
-    next/previous/slider frame navigation within the same stack, and reset
-    back to auto only when a genuinely new dataset is loaded (different
-    frame shape)."""
+def test_manual_levels_survive_next_prev_and_new_loads_until_the_user_resets(tab):
+    """A manually-set color-scale window is only ever changed by the user
+    (ColorScaleControls.reset(keep_user=True)): it stays put across
+    next/previous/slider navigation AND across a new dataset, and goes back
+    to auto only on the user's own Reset."""
     _load_frames(tab, 2, 16)
     assert tab._viewer._manual_levels is None  # fresh load — auto levels
 
@@ -551,6 +558,9 @@ def test_manual_levels_survive_next_prev_but_reset_on_a_new_load(tab):
     assert tab._viewer._manual_levels == (5.0, 95.0)
 
     _load_frames(tab, 3, 32)  # a new dataset — different frame shape
+    assert tab._viewer._manual_levels == (5.0, 95.0)   # still the user's window
+
+    tab._viewer._color_scale.reset()                   # the user's own Reset
     assert tab._viewer._manual_levels is None
 
 

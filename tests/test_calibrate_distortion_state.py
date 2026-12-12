@@ -123,10 +123,10 @@ class TestHydraPage:
         b.set_state(state)
         assert b._dist_coeffs == {"iso_R2", "a1"}
         assert not b._ref_dist.isChecked()
-        # Hydra still captions the checkbox; only the single-detector tab
-        # moved the count onto its button, where the parameter table names
-        # the row in column 0.
-        assert b._ref_dist.text() == "Distortion (0/15)"
+        # The count lives on the button (the parameter table names the row in
+        # column 0); the checkbox itself carries no caption.
+        assert b._dist_btn.text() == "0/15"
+        assert b._ref_dist.text() == ""
 
 
 class TestRealProjectFile:

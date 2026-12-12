@@ -43,7 +43,7 @@ def test_dspacing_project_reopens_with_the_manual_limits_card(app):
     src._cal.setCurrentText(_agbh(src))
     assert _DSP_HDR in src._limits_hdr.text()
     # Two rows the crystalline card has no control for at all.
-    for slot, val in (("tz", 2.5), ("tx", 1.25)):
+    for slot, val in (("tz", 2.5), ("tx", 1.2)):
         src._limit_widgets[slot][0].setChecked(True)
         src._limit_widgets[slot][1].setValue(val)
     state = src.get_state()
@@ -59,7 +59,7 @@ def test_dspacing_project_reopens_with_the_manual_limits_card(app):
     assert _DSP_HDR in dst._limits_hdr.text()
     assert "Always applied" not in dst._limits_note.text()
     assert dst._limits["tz"] == {"on": True, "value": 2.5, "unit": "°"}
-    assert dst._limits["tx"] == {"on": True, "value": 1.25, "unit": "°"}
+    assert dst._limits["tx"] == {"on": True, "value": 1.2, "unit": "°"}
 
 
 def test_crystalline_project_reopens_with_the_crystalline_limits_card(app):

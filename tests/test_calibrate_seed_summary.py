@@ -220,7 +220,7 @@ def test_the_table_follows_the_canonical_parameter_order(tab):
     column 0. BC_Y/BC_Z name the pair because one seed
     tick gates both (the backend takes BC_y/BC_z together)."""
     assert _table_order(tab) == ["Lsd", "BC_Y", "BC_Z", "tx", "ty",
-                                 "tz", "Wavelength", "Distortion"]
+                                 "tz", "Wavelength", "Distortion ▸"]
 
 
 def test_seeding_and_refining_are_read_on_one_row(tab):
