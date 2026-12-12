@@ -88,8 +88,19 @@ def test_readout_sits_beside_the_histogram(app):
 
 
 def test_stats_readout_font_is_20_percent_smaller(app):
-    panel = IntensityStatsPanel()
-    assert panel._text.font().pointSizeF() == pytest.approx(0.8 * 8)
+    # The readout's own 6.4 pt font is what is under test. An app-wide pixel-size
+    # font/stylesheet left behind by an earlier test in a combined run resolves
+    # pointSizeF() to -1, so isolate from global state (restored afterwards).
+    from PyQt5 import QtGui
+    old_font, old_qss = app.font(), app.styleSheet()
+    app.setStyleSheet("")
+    app.setFont(QtGui.QFont())
+    try:
+        panel = IntensityStatsPanel()
+        assert panel._text.font().pointSizeF() == pytest.approx(0.8 * 8)
+    finally:
+        app.setFont(old_font)
+        app.setStyleSheet(old_qss)
 
 
 def test_stats_readout_survives_an_all_equal_frame(app):

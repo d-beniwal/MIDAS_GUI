@@ -1951,6 +1951,15 @@ def test_panel_minimize_to_bottom_ribbon(tab, app):
     tab.show(); app.processEvents()
     split = tab._hsplit
     pt = split.panel_toggles
+    # The proportional default widths are applied from a timer once the tab is
+    # shown; measuring `before` earlier compared unapplied against applied
+    # widths (intermittent 37 px mismatch).
+    import time
+    t0 = time.time()
+    while not pt._applied and time.time() - t0 < 5:
+        app.processEvents(); time.sleep(0.01)
+    app.processEvents()
+    assert pt._applied
     before = split.sizes()
     assert not pt.ribbon.isVisible()
 

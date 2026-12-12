@@ -165,7 +165,12 @@ def test_hydra_minimize_restore_and_persist(app, isolated_settings, name):
 def test_default_proportions_keep_results_large(app, isolated_settings, name, width):
     """Whatever the window width (and whatever any panel's content wants),
     a fresh launch gives Results the largest share and Data/Controls stay
-    within their caps."""
+    within their caps.
+
+    "Largest share" is 45% of the width, unless the tab's own hard minimum for
+    Data plus the capped Controls width leave less than that (the batch tab at
+    ~1100 px: 262 + 316 px of 1056) -- then Results must simply get everything
+    those two do not need, and still be the widest panel."""
     from midas_gui.panel_toggle import _CAP_FRAC
     tab = _make(name)
     tab.resize(width, 900); tab.show(); app.processEvents()
@@ -173,9 +178,14 @@ def test_default_proportions_keep_results_large(app, isolated_settings, name, wi
     _applied(app, pt)
     d, c, r = split.sizes()
     total = split.width()
-    assert r >= 0.45 * total, (d, c, r)
-    assert d <= _CAP_FRAC["data"] * total + 2
-    assert c <= _CAP_FRAC["controls"] * total + 2
+    best_possible = sum(split.sizes()) - pt._base_min["data"] \
+        - int(_CAP_FRAC["controls"] * total)
+    assert r >= min(0.45 * total, best_possible), (d, c, r)
+    assert r > d and r > c, (d, c, r)
+    # A tab's own hard minimum outranks the proportional cap (panel_toggle's
+    # _auto_min = max(base_min, min(content, cap))).
+    assert d <= max(_CAP_FRAC["data"] * total + 2, pt._base_min["data"])
+    assert c <= max(_CAP_FRAC["controls"] * total + 2, pt._base_min["controls"])
     tab.deleteLater(); app.processEvents()
 
 
