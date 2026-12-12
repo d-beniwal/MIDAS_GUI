@@ -578,23 +578,90 @@ def rebin_R_to_grid(r_ax, prof, sigma, grid, lsd, px, wl, unit="Q"):
     return prof_x, sig_x
 
 
-def corrections_counts(spec):
+def corrections_mask(mask):
+    """The detector mask in the form ``integrate_with_corrections`` accepts.
+
+    That function has no ``mask=`` argument, unlike the kernel geometries
+    (``build_geom``), so a mask handed to the corrections path used to be
+    dropped without a word: with polarization or solid-angle correction on,
+    every masked pixel went into the cake. Its ``learnable_mask`` hook is the
+    way in. It multiplies the image by a per-pixel weight AFTER the TransOpt
+    flip, which is the same transformed pixel grid ``build_geom`` gets its
+    mask on, so the caller passes the same (already flipped) array to both.
+
+    Returns a callable module whose output is 1.0 on kept pixels and 0.0 on
+    masked ones (nonzero mask entries are masked, the MIDAS convention), or
+    ``None`` when there is no mask or nothing in it is masked.
+    """
+    if mask is None:
+        return None
+    bad = np.asarray(mask) != 0
+    if not bad.any():
+        return None
+    import torch
+
+    class _StaticMask(torch.nn.Module):
+        def __init__(self, keep):
+            super().__init__()
+            self.register_buffer("keep", keep)
+
+        def forward(self):
+            return self.keep
+
+    return _StaticMask(torch.from_numpy((~bad).astype(np.float64)))
+
+
+def integrate_with_corrections_masked(img_t, spec, corr_mask=None, **kw):
+    """``integrate_with_corrections`` with the detector mask applied.
+
+    ``learnable_mask`` alone multiplies masked pixels by 0, and NaN*0 / inf*0
+    is still NaN -- a dead pixel a bright-field divide turned into inf would
+    poison its bin even though it is masked (the kernel geometries drop such
+    pixels by index instead). So masked pixels are set to exactly 0 here,
+    on the TRANSFORMED grid ``corr_mask`` is defined on: the image is
+    flipped the way the backend would flip it and the backend told not to
+    flip it again. ``learnable_mask`` stays on so anything a later step adds
+    to a masked pixel (``empty_subtraction``) is zeroed too.
+    """
+    import torch
+    import midas_integrate_v2 as m
+    if corr_mask is None:
+        return m.integrate_with_corrections(img_t, spec, **kw)
+    from midas_integrate_v2.binning.trans_opt import (
+        apply_trans_opt_forward, needs_trans_opt)
+    img = img_t.to(torch.float64)
+    if spec.TransOpt and needs_trans_opt(spec.TransOpt):
+        img = apply_trans_opt_forward(img, spec.TransOpt,
+                                      NrPixelsY=spec.NrPixelsY,
+                                      NrPixelsZ=spec.NrPixelsZ)
+    img = torch.where(corr_mask.keep > 0.5, img, torch.zeros_like(img))
+    return m.integrate_with_corrections(img, spec, apply_trans_opt=False,
+                                        learnable_mask=corr_mask, **kw)
+
+
+def corrections_counts(spec, corr_mask=None):
     """Per-(η,R)-bin pixel-count cake for normalising integrate_with_corrections.
 
     integrate_with_corrections returns SUMMED (unnormalised) counts per bin — a flat
     field integrates to a ramp rising with R.  Dividing by this counts cake (the same
     function applied to a ones-image) restores the per-pixel mean, matching the plain
     kernels.  See analyze_workflows/workflow_analysis.md (P0-1).
+
+    ``corr_mask`` (from :func:`corrections_mask`) must be the same one the data
+    cake is integrated with: masked pixels then drop out of the sum AND the
+    count, so the normalised cell is the mean of the unmasked pixels only.
     """
     import torch
     import midas_integrate_v2 as m
     ones = torch.ones((spec.NrPixelsZ, spec.NrPixelsY), dtype=torch.float64)
-    return m.integrate_with_corrections(ones, spec).detach().cpu().numpy()
+    return m.integrate_with_corrections(
+        ones, spec, learnable_mask=corr_mask).detach().cpu().numpy()
 
 
 def integrate_frame(img_t, spec, geom, kernel, corrections, variance_cfg,
                     need_sigma: bool, corr_counts=None, return_cake=False,
-                    weighted: bool = False, cnt_cake=None, eta_take=None):
+                    weighted: bool = False, cnt_cake=None, eta_take=None,
+                    corr_mask=None):
     """Integrate one frame, returning (profile, sigma_or_None) or
     (profile, sigma, cake_2d, cake_sigma_2d).
 
@@ -617,6 +684,12 @@ def integrate_frame(img_t, spec, geom, kernel, corrections, variance_cfg,
     :func:`count_cake`, computed once per geometry); the corrections path reuses its
     own ``corr_counts``.
 
+    ``corr_mask`` is the detector mask for the corrections path (the
+    integration context's ``"corr_mask"``, see :func:`corrections_mask`). The
+    other two paths carry the mask inside ``geom``; this one has no geometry
+    object, so without it the mask is not applied at all. ``corr_counts``
+    must have been built with the same mask.
+
     When return_cake=True, returns a 4-tuple (prof, sigma, cake_2d, cake_sigma) where
     cake_2d/cake_sigma are the (n_eta_bins, n_r_bins) normalised cake and its per-cell
     uncertainty — real per-cell σ for the variance-model path (computed before it's
@@ -628,11 +701,12 @@ def integrate_frame(img_t, spec, geom, kernel, corrections, variance_cfg,
 
     pol, sa = corrections
     if pol is not None or sa is not None:
-        int2d = m.integrate_with_corrections(
-            img_t, spec, polarization=pol, solid_angle=sa).detach().cpu().numpy()
+        int2d = integrate_with_corrections_masked(
+            img_t, spec, corr_mask, polarization=pol,
+            solid_angle=sa).detach().cpu().numpy()
         int2d = eta_wrap.apply_take(int2d, eta_take)
         counts = corr_counts if corr_counts is not None else eta_wrap.apply_take(
-            corrections_counts(spec), eta_take)
+            corrections_counts(spec, corr_mask), eta_take)
         with np.errstate(invalid="ignore", divide="ignore"):
             norm = np.where(counts > 0.5, int2d / counts, np.nan)
         prof = _profile_from_cake(norm, count_cake=counts if weighted else None)
@@ -699,8 +773,11 @@ def build_integration_context(spec, kernel: str, mask, corrections, weighted: bo
         bin_spec = replace_spec_eta(spec, plan.bin_min, plan.bin_max)
         bin_spec.validate()
     geom = None if corr_on else build_geom(bin_spec, kernel, mask)
+    # The corrections path has no geometry object to carry the mask, so it
+    # gets its own handle on it -- see corrections_mask.
+    corr_mask = corrections_mask(mask) if corr_on else None
     r_ax = compute_r_axis(bin_spec)
-    corr_counts = corrections_counts(bin_spec) if corr_on else None
+    corr_counts = corrections_counts(bin_spec, corr_mask) if corr_on else None
     cnt = (count_cake(geom, kernel, bin_spec.NrPixelsZ, bin_spec.NrPixelsY)
            if (weighted and not corr_on) else None)
     # The count cakes are consumed alongside a cake that has ALREADY been cut
@@ -714,7 +791,7 @@ def build_integration_context(spec, kernel: str, mask, corrections, weighted: bo
             "eta_plan_problem": plan.problem,
             "geom": geom, "r_ax": r_ax, "corr_counts": corr_counts,
             "cnt": cnt, "eta_ax": eta_ax, "lsd": lsd, "px": px, "wl": wl,
-            "corr_on": corr_on}
+            "corr_on": corr_on, "corr_mask": corr_mask}
 
 
 def replace_spec_eta(spec, eta_min: float, eta_max: float):
@@ -2974,6 +3051,7 @@ class BatchWorker(QtCore.QThread):
             geom = ctx["geom"]; corr_on = ctx["corr_on"]
             eta_take = ctx["eta_take"]; bin_spec = ctx["bin_spec"]
             corr_counts = ctx["corr_counts"]; cnt = ctx["cnt"]
+            corr_mask = ctx.get("corr_mask")
             r_ax = ctx["r_ax"]; eta_ax = ctx["eta_ax"]
             want_zarr = "zarr" in self._fmts and self._out_dir is not None
             want_cake = ("2d_csv" in self._fmts) or self._multi_azimuth or want_zarr
@@ -3192,7 +3270,7 @@ class BatchWorker(QtCore.QThread):
                                 replace_spec_eta(cur_spec, eta_wrap.ETA_LO,
                                                  eta_wrap.ETA_HI))
                     cur_geom = None if corr_on else build_geom(cur_bin, self._kernel, mask)
-                    cur_cc   = (eta_wrap.apply_take(corrections_counts(cur_bin), eta_take)
+                    cur_cc   = (eta_wrap.apply_take(corrections_counts(cur_bin, corr_mask), eta_take)
                                 if corr_on else None)
                     cur_cnt  = (eta_wrap.apply_take(
                                     count_cake(cur_geom, self._kernel, cur_bin.NrPixelsZ,
@@ -3211,14 +3289,14 @@ class BatchWorker(QtCore.QThread):
                         img_t, cur_spec, cur_geom, self._kernel, self._corrections,
                         self._variance_cfg, need_sigma, corr_counts=cur_cc,
                         eta_take=eta_take,
-                        return_cake=True, weighted=self._weighted, cnt_cake=cur_cnt)
+                        return_cake=True, weighted=self._weighted, cnt_cake=cur_cnt, corr_mask=corr_mask)
                 else:
                     cake_2d = None; cake_sigma = None
                     prof, sigma = integrate_frame(
                         img_t, cur_spec, cur_geom, self._kernel, self._corrections,
                         self._variance_cfg, need_sigma, corr_counts=cur_cc,
                         eta_take=eta_take,
-                        weighted=self._weighted, cnt_cake=cur_cnt)
+                        weighted=self._weighted, cnt_cake=cur_cnt, corr_mask=corr_mask)
 
                 if sigma is None:
                     sigma = np.sqrt(np.maximum(prof, 0.0))
@@ -3575,7 +3653,8 @@ class PumpProbeWorker(QtCore.QThread):
                 prof, _ = integrate_frame(
                     img_t, spec, geom, self._kernel, self._corrections,
                     None, False, corr_counts=corr_counts, eta_take=eta_take,
-                    weighted=self._weighted, cnt_cake=cnt)
+                    weighted=self._weighted, cnt_cake=cnt,
+                    corr_mask=ctx.get("corr_mask"))
                 if self._q_cfg:
                     prof, _ = rebin_R_to_grid(compute_r_axis(spec), prof, None,
                                               out_grid, lsd, px, wl, rebin_unit)
@@ -4520,7 +4599,8 @@ class FolderMonitorWorker(QtCore.QThread):
                         img_t, spec, geom, self._kernel, self._corrections,
                         self._variance_cfg, True, corr_counts=corr_counts,
                         eta_take=eta_take,
-                        weighted=self._weighted, cnt_cake=cnt)
+                        weighted=self._weighted, cnt_cake=cnt,
+                        corr_mask=ctx.get("corr_mask"))
                     if sigma is None:
                         sigma = np.sqrt(np.maximum(prof, 0.0))
                     if self._q_cfg:
@@ -4967,8 +5047,14 @@ class BatchRunCoordinator(QtCore.QObject):
             self._on_geom_ready(self._context)
             return
         self.log_line.emit("[batch] Building geometry (one-time, shared)…")
+        # Flipped the same way BatchWorker.run() flips it before building its
+        # own map: the map bins against the TRANSFORMED pixel grid, and the
+        # mask has no backend hook that would flip it there.
+        mask, im_trans = self._args["mask"], self._args.get("im_trans")
+        if mask is not None and im_trans:
+            mask = _apply_im_trans(mask.astype(np.float32), im_trans)
         gw = _GeomBuildWorker(self._args["spec"], self._args["kernel"],
-                              self._args["mask"], self._args["corrections"],
+                              mask, self._args["corrections"],
                               self._args["weighted"], parent=self)
         self._geom_worker = gw
         gw.done.connect(self._on_geom_ready)
@@ -5464,13 +5550,21 @@ class _CorrectionPreviewWorkerImpl(QtCore.QThread):
             img = self._image.astype(np.float64)
             if self._dark is not None:
                 img = np.clip(img - self._dark.astype(np.float64), 0, None)
-            if self._mask is not None:
-                img = img.copy(); img[self._mask.astype(bool)] = 0.0
+            # Zeroing masked pixels alone is not masking: they still counted
+            # in every bin's pixel count, so both profiles came out low where
+            # the mask covered. The mask goes to the geometry and to the
+            # corrections path instead, on the TRANSFORMED grid (spec.TransOpt
+            # flips the raw image inside both; see BatchWorker.run()).
+            im_trans = tuple(getattr(self._result, "im_trans", ()) or ())
+            mask = self._mask
+            if mask is not None and im_trans:
+                mask = _apply_im_trans(mask.astype(np.float32), im_trans)
+            corr_mask = corrections_mask(mask)
             img_t = torch.from_numpy(img)
             lsd, px, wl = float(spec.Lsd), float(spec.pxY), float(spec.Wavelength)
 
             # Uncorrected reference
-            geom = build_geom(spec, "subpixel2", None)
+            geom = build_geom(spec, "subpixel2", mask)
             prof_unc, _ = integrate_frame(img_t, spec, geom, "subpixel2",
                                           (None, None), None, need_sigma=False)
 
@@ -5487,11 +5581,11 @@ class _CorrectionPreviewWorkerImpl(QtCore.QThread):
                 empty_img = _load_image(ev["path"]).astype(np.float64)
                 empty = m.EmptySubtraction(torch.from_numpy(empty_img),
                                            scale=ev.get("scale", 1.0))
-            cake = m.integrate_with_corrections(
-                img_t, spec, polarization=pol, solid_angle=sa,
+            cake = integrate_with_corrections_masked(
+                img_t, spec, corr_mask, polarization=pol, solid_angle=sa,
                 empty_subtraction=empty).detach().cpu().numpy()
             # integrate_with_corrections is unnormalised → divide by the pixel-count cake
-            counts = corrections_counts(spec)
+            counts = corrections_counts(spec, corr_mask)
             with np.errstate(invalid="ignore", divide="ignore"):
                 cake = np.where(counts > 0.5, cake / counts, np.nan)
             prof = _profile_from_cake(cake)

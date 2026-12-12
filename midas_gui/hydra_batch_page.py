@@ -38,7 +38,7 @@ from PyQt5 import QtCore, QtWidgets
 from midas_gui.constants import (KERNELS, ERROR_MODELS,
                                  DEFAULT_KERNEL, DEFAULT_ERROR_MODEL)
 from midas_gui.helpers import (
-    collapse_cake_eta, _fspin, _browse, _NoScrollComboBox,
+    collapse_cake_eta, _fspin, _browse, _NoScrollComboBox, mask_fingerprint,
     _NoScrollSpinBox, widgets_to_dict, apply_dict_to_widgets, _load_image,
     rmax_corner_px, draw_polar_bin_overlay, browse_start_dir,
     warn_if_path_missing, suggest_panel_base_output_dir,
@@ -1769,7 +1769,7 @@ class HydraBatchPage(QtWidgets.QWidget):
             calib = ("calib", id(card.result))
         else:
             calib = ("file", card.file_path())
-        mask_id = None if mask is None else (tuple(mask.shape), int(np.count_nonzero(mask)))
+        mask_id = mask_fingerprint(mask)
         pol, sa = corrections
         cake = tuple(round(v, 4) for v in card.caking().values())
         return (calib, kernel, cake,

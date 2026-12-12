@@ -23,7 +23,8 @@ from midas_gui.constants import (KERNELS, ERROR_MODELS,
                            DEFAULT_NICKEL_DIR, DEFAULT_KERNEL,
                            DEFAULT_ERROR_MODEL)
 from midas_gui.helpers import (
-    _fspin, _browse, _build_spec, spec_from_geometry_file,
+    _fspin, _browse, _build_spec, spec_from_geometry_file, mask_fingerprint,
+    geometry_fields_from_file, calib_sidecar_warnings,
     resolve_calibration_fields, full_calibration_snapshot,
     pixel_readout_text, collapse_cake_eta, make_calib_values_button,
     rmax_corner_px, rmax_edge_px, draw_polar_bin_overlay, _NoScrollSpinBox,
@@ -515,6 +516,29 @@ class BatchTab(QtWidgets.QWidget):
         called fresh each time it's opened."""
         return resolve_calibration_fields(
             self._calib_result, self._use_json_btn.isChecked(), self._json_ed.text())
+
+    def _check_calib_sidecars(self) -> None:
+        """Warn (under the file field, and once in the log) when the selected
+        calibration file names a panel-shifts file or residual map that is
+        missing or unusable. Integration then runs without it, which changes
+        the result for a tiled detector — so it should not be a console-only
+        note."""
+        path = self._json_ed.text().strip()
+        warnings = []
+        if path and Path(path).is_file():
+            try:
+                warnings = calib_sidecar_warnings(geometry_fields_from_file(path))
+            except Exception:
+                warnings = []   # unreadable file: the popup already says so
+        self._calib_warn_lbl.setText("\n".join(f"⚠ {w}" for w in warnings))
+        self._calib_warn_lbl.setVisible(bool(warnings))
+        key = (path, tuple(warnings))
+        log = getattr(self, "_log", None)
+        if warnings and key != self._calib_warn_key and log is not None:
+            for w in warnings:
+                log.append(f"[batch] Warning: calibration file "
+                           f"{Path(path).name} names {w}")
+        self._calib_warn_key = key
 
     def _apply_rmax_preset(self, formula) -> None:
         """Corner/Edge button handler — ``formula`` is ``rmax_corner_px`` or
@@ -1448,6 +1472,18 @@ class BatchTab(QtWidgets.QWidget):
         self._json_ed.textChanged.connect(
             lambda t: self._use_json_btn.setChecked(True) if t.strip() else None)
         cal.body.addLayout(jr)
+        # Sidecar files the calibration file names (PanelShiftsFile,
+        # ResidualCorrectionMap) that are missing or unusable — hidden unless
+        # there's something to warn about. See _check_calib_sidecars.
+        self._calib_warn_lbl = QtWidgets.QLabel()
+        self._calib_warn_lbl.setWordWrap(True)
+        self._calib_warn_lbl.setStyleSheet(
+            f"color:{getattr(S, 'WARN', '#e0a030')};font-size:10px")
+        self._calib_warn_lbl.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self._calib_warn_lbl.setVisible(False)
+        cal.body.addWidget(self._calib_warn_lbl)
+        self._calib_warn_key = None
+        self._json_ed.textChanged.connect(lambda *_: self._check_calib_sidecars())
         # "Calibration values" used to be an always-visible grid here (took a
         # lot of vertical space); it's now a popup, opened on click, showing
         # the same fields — see helpers.make_calib_values_button.
@@ -3132,7 +3168,7 @@ class BatchTab(QtWidgets.QWidget):
         else:
             calib = ("file", self._json_ed.text().strip())
         mask = self._loader.composite_mask()
-        mask_id = None if mask is None else (tuple(mask.shape), int(np.count_nonzero(mask)))
+        mask_id = mask_fingerprint(mask)
         pol, sa = corrections
         return (calib, kernel, round(self._r_bin.value(), 4), round(self._e_bin.value(), 4),
                 round(self._r_min.value(), 4), round(self._r_max.value(), 4),

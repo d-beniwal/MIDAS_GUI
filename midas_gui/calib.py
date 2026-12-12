@@ -1598,6 +1598,67 @@ def panel_module_rects(layout: dict) -> list:
             for iy in range(n_y) for iz in range(n_z)]
 
 
+_TENSOR_REPR_NUM = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def _numeric_array(v) -> np.ndarray:
+    """A tensor / array / nested list as a float array; also the printed
+    ``'tensor([[...]], dtype=torch.float64)'`` text that projects saved before
+    2026-12-10 hold (4 decimals) -- parsed from its numbers, dtype dropped."""
+    if hasattr(v, "detach"):
+        v = v.detach().cpu().numpy()
+    if isinstance(v, str):
+        body = v.split("dtype=")[0]
+        return np.asarray([float(x) for x in _TENSOR_REPR_NUM.findall(body)],
+                          dtype=float)
+    return np.asarray(v, dtype=float)
+
+
+def panel_shift_arrays(result):
+    """``(dyz [N, 2] px, dtheta [N] deg)`` of a multi-panel result, or None.
+
+    The result's shifts file first (``id dY dZ dθ dLsd dp2`` rows, full
+    precision; a reopened project materializes one), else
+    ``result._panel_unpacked`` in whatever form it arrives: tensors after a
+    fit, lists or JSON text after a project reopen, or the tensor-repr text
+    of older projects. Values as stored: the reference module's row is zero.
+    Never raises: anything unreadable gives None."""
+    import json as _json
+    n = None
+    pl = getattr(result, "panel_layout", None)
+    try:
+        if pl:
+            n = int(pl["n_y"]) * int(pl["n_z"])
+    except (KeyError, TypeError, ValueError):
+        n = None
+    path = getattr(result, "panel_shifts_path", None)
+    if path and os.path.isfile(str(path)):
+        try:
+            rows = np.atleast_2d(np.loadtxt(str(path)))
+            rows = rows[np.argsort(rows[:, 0])]
+            if rows.shape[1] >= 4 and (n is None or len(rows) == n):
+                return rows[:, 1:3].astype(float), rows[:, 3].astype(float)
+        except (OSError, ValueError, IndexError):
+            pass
+    pu = getattr(result, "_panel_unpacked", None)
+    if isinstance(pu, str):
+        try:
+            pu = _json.loads(pu)
+        except ValueError:
+            pu = None
+    if isinstance(pu, dict) and pu.get("panel_delta_yz") is not None:
+        try:
+            dyz = _numeric_array(pu["panel_delta_yz"]).reshape(-1, 2)
+            th = pu.get("panel_delta_theta")
+            dth = (_numeric_array(th).reshape(-1) if th is not None
+                   else np.zeros(len(dyz)))
+            if len(dth) == len(dyz) and (n is None or len(dyz) == n):
+                return dyz, dth
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def panel_gap_mask(layout: dict, shape) -> np.ndarray:
     """Boolean ``(NZ, NY)`` mask, True on pixels no module covers (the gaps).
 

@@ -461,6 +461,16 @@ def _jsonable(v):
     """
     if isinstance(v, (set, frozenset)):
         return sorted(v, key=str)
+    # A tensor or array nested in a field (e.g. _panel_unpacked's module
+    # shifts) as numbers. Left alone, json's default=str stored its printed
+    # repr -- 'tensor([[ 0.0000, ...]])', rounded to 4 decimals and no longer
+    # a number -- which a reopened project then handed back as text.
+    if hasattr(v, "detach"):
+        v = v.detach().cpu().numpy()
+    if isinstance(v, np.ndarray):
+        return v.tolist()
+    if isinstance(v, np.generic):
+        return v.item()
     if isinstance(v, dict):
         return {k: _jsonable(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):

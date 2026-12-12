@@ -176,12 +176,40 @@ def test_closest_preset_by_size():
 
 
 @pytest.fixture
-def cal_tab():
+def cal_tab(shared_tab):
+    """The module's one CalibrationTab, handed back in the state it was found.
+
+    These tests used to build a fresh tab each (four in a row), which segfaults
+    intermittently under pyqtgraph on macOS (see ``shared_tab``). They mutate the
+    panel-layout widgets and the image, so put those back afterwards rather than
+    leaving them for the next test."""
+    tab = shared_tab
+    spins = ("_pn_y", "_pn_z", "_ps_y", "_ps_z", "_pg_y", "_pg_z")
+    saved = {n: getattr(tab, n).value() for n in spins}
+    preset = tab._panel_preset.currentText()
+    grp, transp, image = tab._panel_grp.isChecked(), tab._transp.isChecked(), tab._image
+    yield tab
+    tab._panel_grp.setChecked(False)
+    tab._transp.setChecked(transp)
+    for n, v in saved.items():
+        getattr(tab, n).setValue(v)
+    tab._panel_preset.setCurrentText(preset)      # after the spins: editing them flips it to Custom
+    tab._image = image
+    tab._panel_grp.setChecked(grp)
+    tab._update_panel_size_note()
+
+
+@pytest.fixture(scope="module")
+def shared_tab():
+    """One CalibrationTab for the overlay/tooltip tests: building many tabs in
+    one process trips a pyqtgraph bus error (ColorMapMenu) on macOS."""
     QtWidgets = pytest.importorskip("PyQt5.QtWidgets")
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     from midas_gui.tab_calibrate import CalibrationTab
     tab = CalibrationTab()
     yield tab
+    QtWidgets.QToolTip.hideText()
+    tab.close()
     tab.deleteLater()
     app.processEvents()
 
@@ -219,8 +247,14 @@ def test_a_size_mismatch_is_flagged_in_orange(cal_tab):
 
 def test_a_transposed_frame_points_at_the_transpose_box(cal_tab):
     tab = cal_tab
+    tab._transp.setChecked(False)                       # not whatever the saved profile has
+    # Ticking Multi-panel picks the detector closest to the loaded image, so give
+    # it the Pilatus 2M-shaped frame first (a profile that auto-loads a demo image
+    # would otherwise pick a different detector).
+    tab._image = np.zeros((1679, 1475), np.float32)
     tab._panel_preset.setCurrentText("Pilatus 2M")
     tab._panel_grp.setChecked(True)
+    assert tab._panel_preset.currentText() == "Pilatus 2M"
     tab._image = np.zeros((1475, 1679), np.float32)     # Y and Z swapped
     tab._update_panel_size_note()
     assert "Transpose" in _note(tab)
@@ -392,13 +426,12 @@ def test_synthetic_tiled_fit_survives_the_integrator_handoff(tiled_fit):
     assert float(np.percentile(err, 99)) < 0.12, float(err.max())
 
 
-def test_panel_group_tooltips_are_per_field():
+def test_panel_group_tooltips_are_per_field(shared_tab):
     """Each grid field says what it is; the general multi-panel explanation
     shows only over the group's checkbox title, not inside the box."""
     from PyQt5 import QtCore, QtGui, QtWidgets
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    from midas_gui.tab_calibrate import CalibrationTab
-    tab = CalibrationTab()
+    tab = shared_tab
     tab.show()
     g = tab._panel_grp
     g.setChecked(True)
@@ -418,7 +451,6 @@ def test_panel_group_tooltips_are_per_field():
     assert help_at(tab._panel_grp_tip.title_rect().center())
     assert not help_at(QtCore.QPoint(g.width() - 3, g.height() - 3))
     QtWidgets.QToolTip.hideText()
-    tab.close()
 
 
 # ── FixPanelID (reference module) ───────────────────────────────────────────
@@ -522,11 +554,10 @@ def test_synthetic_tiled_fit_with_another_reference_module(tmp_path):
     assert float(np.percentile(err, 99)) < 0.12, float(err.max())
 
 
-def test_panel_fix_spin_and_overlay():
+def test_panel_fix_spin_and_overlay(shared_tab):
     from PyQt5 import QtWidgets
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    from midas_gui.tab_calibrate import CalibrationTab
-    tab = CalibrationTab()
+    tab = shared_tab
     tab._panel_grp.setChecked(True)
     tab._apply_panel_preset("Pilatus 2M")
     assert tab._panel_fix.maximum() == 3 * 8 - 1
@@ -542,3 +573,96 @@ def test_panel_fix_spin_and_overlay():
     assert sorted(int(t.textItem.toPlainText()) for t in texts) == list(range(6))
     tab._panel_id_check.setChecked(False)
     assert tab._panel_id_items == []
+
+
+# ── panelID overlay: shift / rotation glyphs ────────────────────────────────
+
+def test_shift_arrow_points_along_the_shift():
+    from midas_gui.tab_calibrate import shift_arrow_polygon
+    pts = shift_arrow_polygon(100.0, 50.0, 30.0, -40.0, 195.0)
+    tip = max(pts, key=lambda p: (p[0] - 100) * 0.6 + (p[1] - 50) * -0.8)
+    assert tip == pytest.approx((130.0, 10.0))
+    assert shift_arrow_polygon(0, 0, 0, 0, 195) is None
+
+
+def test_rotation_arc_turns_with_the_sign():
+    from midas_gui.tab_calibrate import rotation_arc
+    (ys, zs), head = rotation_arc(0.0, 0.0, 10.0, 90.0)
+    assert (ys[0], zs[0]) == pytest.approx((0.0, 10.0))      # starts at +Z
+    assert head[0] == pytest.approx((-10.0, 0.0))            # +90°: toward -Y
+    (_ys, _zs), head = rotation_arc(0.0, 0.0, 10.0, -90.0)
+    assert head[0] == pytest.approx((10.0, 0.0))
+    assert rotation_arc(0, 0, 10, 2.0) is None
+
+
+def test_panel_id_overlay_draws_fit_glyphs(shared_tab):
+    from types import SimpleNamespace
+    from PyQt5 import QtWidgets
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    tab = shared_tab
+    tab._panel_grp.setChecked(True)
+    tab._apply_panel_preset("Pilatus 2M")
+    tab._image = np.zeros((1679, 1475), dtype=np.float32)
+    tab._show_calib_image(autorange=True)
+    dyz = np.zeros((24, 2)); dyz[5] = [0.3, -0.4]; dyz[9] = [0.1, 0.0]
+    dth = np.zeros(24); dth[5] = 0.02
+    # As a reopened project hands it back: JSON text.
+    import json
+    tab._calib_result = SimpleNamespace(
+        panel_layout=tab._panel_layout_dict(), fix_panel_id=0, tx=0.0,
+        BC_y=700.0, BC_z=800.0,
+        _panel_unpacked=json.dumps({"panel_delta_yz": dyz.tolist(),
+                                    "panel_delta_theta": dth.tolist()}))
+    tab._panel_id_check.setChecked(True)
+    app.processEvents()
+    polys = [it for it in tab._panel_id_items
+             if isinstance(it, QtWidgets.QGraphicsPolygonItem)]
+    assert len(polys) == 3          # two shift arrows + one rotation head
+    texts = [it.textItem.toPlainText() for it in tab._panel_id_items
+             if hasattr(it, "textItem")]
+    assert "0.50 px   +0.020°" in texts and "reference" in texts
+    assert tab._panel_id_note.text().startswith("shift ×")
+    # A grid that no longer matches the fit draws boundaries and ids only.
+    tab._pn_z.setValue(4)
+    assert not [it for it in tab._panel_id_items
+                if isinstance(it, QtWidgets.QGraphicsPolygonItem)]
+    assert "differs" in tab._panel_id_note.text()
+
+
+def test_panel_shifts_from_an_older_projects_tensor_text(tmp_path):
+    """Projects saved before 2026-12-10 hold _panel_unpacked values as the
+    printed tensor ('tensor([[...]], dtype=torch.float64)'); the overlay
+    crashed on it. The shifts file wins when present; the text parses
+    otherwise; junk gives None instead of raising."""
+    from types import SimpleNamespace
+    torch = pytest.importorskip("torch")
+    dyz = torch.tensor([[0.0, 0.0], [0.0566, 0.0702], [-0.0281, 0.0817]],
+                       dtype=torch.float64)
+    th = torch.zeros(3, dtype=torch.float64)
+    lay = dict(n_y=3, n_z=1, sy=10, sz=10, gap_y=0, gap_z=0)
+    res = SimpleNamespace(panel_layout=lay, panel_shifts_path=None,
+                          _panel_unpacked={"panel_delta_yz": str(dyz),
+                                           "panel_delta_theta": str(th)})
+    got = calib.panel_shift_arrays(res)
+    assert np.allclose(got[0], dyz.numpy()) and np.allclose(got[1], 0)
+
+    f = tmp_path / "s.txt"
+    f.write_text("0 0 0 0 0 0\n1 0.056612 0.070234 0.001 0 0\n2 -0.02 0.08 0 0 0\n")
+    res.panel_shifts_path = str(f)
+    got = calib.panel_shift_arrays(res)
+    assert got[0][1].tolist() == [0.056612, 0.070234]      # file, full precision
+
+    res.panel_shifts_path = None
+    res._panel_unpacked = {"panel_delta_yz": "garbage", "panel_delta_theta": "x"}
+    assert calib.panel_shift_arrays(res) is None
+
+
+def test_project_state_stores_nested_tensors_as_numbers():
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from midas_gui.project import sanitize_result_dict
+    import json
+    res = SimpleNamespace(Lsd=1.0, _panel_unpacked={
+        "panel_delta_yz": torch.tensor([[0.123456789, -0.5]], dtype=torch.float64)})
+    d = json.loads(json.dumps(sanitize_result_dict(res)))
+    assert d["_panel_unpacked"]["panel_delta_yz"] == [[0.123456789, -0.5]]

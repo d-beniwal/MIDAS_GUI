@@ -589,9 +589,36 @@ class _SaveParamstestDialog(QtWidgets.QDialog):
 
         btns = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
-        btns.accepted.connect(self.accept)
+        btns.accepted.connect(self._on_save)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
+
+    def _on_save(self):
+        """An existing output file with no template is almost always "update
+        this file" — a standalone write would wipe its scan/ring/threshold
+        lines. Ask, and default to updating in place (the file then acts as
+        its own template, so only the calibration's values change)."""
+        out = self._out_edit.text().strip()
+        if out and not self._tmpl_edit.text().strip() and Path(out).is_file():
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Question)
+            box.setWindowTitle("File already exists")
+            box.setText(f"{Path(out).name} already exists.")
+            box.setInformativeText(
+                "Update it in place: only the calibration values (Lsd, BC, tilts, "
+                "distortion, pixel size, wavelength, panel/residual-map keys) are "
+                "replaced; every other line is kept.\n\n"
+                "Overwrite: replace the whole file with a standalone paramstest.")
+            upd = box.addButton("Update in place", QtWidgets.QMessageBox.AcceptRole)
+            ovr = box.addButton("Overwrite", QtWidgets.QMessageBox.DestructiveRole)
+            box.addButton(QtWidgets.QMessageBox.Cancel)
+            box.setDefaultButton(upd)
+            box.exec_()
+            if box.clickedButton() is upd:
+                self._tmpl_edit.setText(out)
+            elif box.clickedButton() is not ovr:
+                return
+        self.accept()
 
     def _browse_out(self):
         p, _ = QtWidgets.QFileDialog.getSaveFileName(

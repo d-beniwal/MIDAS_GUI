@@ -55,6 +55,60 @@ from midas_gui import settings
 from midas_gui import style as S
 
 
+def _shift_colour(t: float) -> tuple:
+    """RGBA for a shift at fraction ``t`` of the largest: blue → cyan →
+    white, which stays readable on the hot/gray detector colour maps."""
+    stops = [(70, 120, 255), (0, 220, 255), (190, 255, 240), (255, 255, 255)]
+    t = min(max(float(t), 0.0), 1.0) * (len(stops) - 1)
+    i = min(int(t), len(stops) - 2)
+    f = t - i
+    c = [round(a + (b - a) * f) for a, b in zip(stops[i], stops[i + 1])]
+    return (*c, 230)
+
+
+def shift_arrow_polygon(cy, cz, vy, vz, size):
+    """Filled arrow from (cy, cz) along (vy, vz), in pixel coordinates, as a
+    list of (y, z) points; ``size`` (a module's short side) sets the shaft
+    and head width. None for a zero-length arrow."""
+    L = math.hypot(vy, vz)
+    if L <= 0:
+        return None
+    uy, uz = vy / L, vz / L
+    ny, nz = -uz, uy
+    w = 0.05 * size
+    h = min(0.45 * L, 0.16 * size)
+    hw = 2.6 * w
+    ty, tz = cy + vy, cz + vz
+    by, bz = ty - uy * h, tz - uz * h
+    return [(cy + ny * w / 2, cz + nz * w / 2), (by + ny * w / 2, bz + nz * w / 2),
+            (by + ny * hw / 2, bz + nz * hw / 2), (ty, tz),
+            (by - ny * hw / 2, bz - nz * hw / 2), (by - ny * w / 2, bz - nz * w / 2),
+            (cy - ny * w / 2, cz - nz * w / 2)]
+
+
+def rotation_arc(cy, cz, r, sweep_deg):
+    """Curved arrow about (cy, cz): an arc of radius ``r`` starting at +Z and
+    sweeping ``sweep_deg`` (positive = from +Y toward +Z, the direction a
+    positive panel rotation turns), plus its arrowhead polygon. Returns
+    ``((ys, zs), head_points)``, or None for a sweep under 4°."""
+    if abs(sweep_deg) < 4.0:
+        return None
+    a0 = math.pi / 2
+    a1 = a0 + math.radians(sweep_deg)
+    n = max(8, int(abs(sweep_deg) / 6))
+    ang = np.linspace(a0, a1 - math.copysign(0.18, sweep_deg) * min(1.0, abs(a1 - a0)), n)
+    ys, zs = cy + r * np.cos(ang), cz + r * np.sin(ang)
+    sgn = 1.0 if sweep_deg > 0 else -1.0
+    ty, tz = cy + r * math.cos(a1), cz + r * math.sin(a1)       # tip
+    dy, dz = -math.sin(a1) * sgn, math.cos(a1) * sgn            # tangent
+    h = 0.32 * r
+    by, bz = ty - dy * h, tz - dz * h
+    ny, nz = -dz, dy
+    head = [(ty, tz), (by + ny * h * 0.5, bz + nz * h * 0.5),
+            (by - ny * h * 0.5, bz - nz * h * 0.5)]
+    return (ys, zs), head
+
+
 class _TitleOnlyToolTip(QtCore.QObject):
     """Show ``text`` as a checkable group box's tooltip only while the mouse is
     over its title/checkbox, not anywhere inside the box (a plain group-box
@@ -1163,10 +1217,17 @@ class CalibrationTab(QtWidgets.QWidget):
             "Overlay the module grid from the Multi-panel card: each module's "
             "boundary and its id (iy × panels Z + iz, the id used by the "
             "panel shifts and Fixed panel), drawn semi-transparent. The fixed "
-            "(reference) module is drawn in orange.")
+            "(reference) module is drawn in orange.\n\nAfter a multi-panel "
+            "fit, each module also shows its refined shift (straight arrow, "
+            "coloured by size) and rotation (curved violet arrow), scaled up "
+            "by the factors printed beside this box, with the values in px "
+            "and degrees.")
         self._panel_id_items: list = []
         self._panel_id_check.toggled.connect(self._update_panel_id_overlay)
         tb.addWidget(self._panel_id_check)
+        self._panel_id_note = QtWidgets.QLabel("")
+        self._panel_id_note.setStyleSheet(f"color:{S.MUTED};font-size:10px")
+        tb.addWidget(self._panel_id_note)
         self._axis_items: list = []
         for sig in (self._seed_bcy.valueChanged, self._seed_bcz.valueChanged):
             sig.connect(self._redraw_lab_axes_if_on)
@@ -1404,13 +1465,42 @@ class CalibrationTab(QtWidgets.QWidget):
         """Fixed panel can name only a module of the current grid."""
         self._panel_fix.setMaximum(max(self._pn_y.value() * self._pn_z.value() - 1, 0))
 
+    def _panel_fit_shifts(self):
+        """``(dyz, dtheta, fix_id, note)`` of the fit on screen when it
+        refined module shifts on the grid the Multi-panel card shows, else
+        ``(None, None, None, note)`` with why not ("" = no multi-panel fit)."""
+        from midas_gui.calib import panel_shift_arrays
+        res = self._calib_result or self._result
+        pl = getattr(res, "panel_layout", None) if res is not None else None
+        if not pl:
+            return None, None, None, ""
+        cur = self._panel_layout_dict()
+        same = all(int(pl.get(k, -1)) == int(cur[k]) for k in ("n_y", "n_z", "sy", "sz")) \
+            and all(str(pl.get(k, 0)) == str(cur[k]) for k in ("gap_y", "gap_z"))
+        if not same:
+            return None, None, None, ("fit's module grid differs from the "
+                                      "Multi-panel card: shifts not drawn")
+        arrs = panel_shift_arrays(res)
+        if arrs is None:
+            return None, None, None, "module shifts of this result unreadable"
+        return arrs[0], arrs[1], int(getattr(res, "fix_panel_id", 0) or 0), ""
+
     def _update_panel_id_overlay(self, *_):
-        """Draw (or clear) the module boundaries and ids over the image.
+        """Draw (or clear) the module boundaries and ids over the image and,
+        once a multi-panel fit is on screen, each module's refined shift
+        (straight arrow) and rotation (curved arrow).
 
         Drawn in the displayed (Transforms-applied) frame, the one the module
         grid and the fit use, and carried into the lab frame with the image
         like the ring overlay. Module (iy, iz) covers pixel columns
-        y0..y0+sy and rows z0..z0+sz (ImageItem pixel i spans [i, i+1))."""
+        y0..y0+sy and rows z0..z0+sz (ImageItem pixel i spans [i, i+1)).
+
+        Shifts are a fraction of a pixel, so the glyphs are scaled up (the
+        factor is printed beside the checkbox): the longest arrow spans ~36 %
+        of a module, the largest rotation ~270°. An arrow points where the
+        module's pixels move (the PanelShiftsFile convention, y + dY); a
+        positive rotation turns from +Y toward +Z, so it follows the display
+        origin like everything else drawn in pixel coordinates."""
         if not hasattr(self, "_panel_id_check") or not hasattr(self, "_panel_fix"):
             return                      # still building the UI
         import pyqtgraph as pg
@@ -1419,39 +1509,115 @@ class CalibrationTab(QtWidgets.QWidget):
         for it in self._panel_id_items:
             iv.removeItem(it)
         self._panel_id_items.clear()
+        self._panel_id_note.setText("")
+        self._panel_id_note.setToolTip("")
         if not self._panel_id_check.isChecked() or self._img_view._data is None:
             return
         rects = panel_module_rects(self._panel_layout_dict())
-        fix = self._panel_fix.value()
+        try:
+            dyz, dth, fit_fix, note = self._panel_fit_shifts()
+        except Exception as e:          # an overlay must never take the tab down
+            dyz = dth = fit_fix = None
+            note = f"module shifts not drawn ({type(e).__name__})"
+        fix = fit_fix if dyz is not None else self._panel_fix.value()
+        tf = getattr(self._img_view, "_lab_tf", None)
+
+        def add(item, z):
+            item.setZValue(z)
+            iv.addItem(item)
+            self._panel_id_items.append(item)
+
+        def add_data(item, z):          # positioned in pixel coordinates
+            add(item, z)
+            self._img_view.apply_lab_transform(item)
+
+        def add_text(text, y, z, colour, size, bold=False, zv=22):
+            # Dark translucent backing: readable on a saturated frame too.
+            t = pg.TextItem(text, color=colour, anchor=(0.5, 0.5),
+                            fill=pg.mkBrush(0, 0, 0, 120))
+            f = QtGui.QFont(); f.setPointSize(size); f.setBold(bold)
+            t.setFont(f)
+            pt = QtCore.QPointF(y, z)
+            t.setPos(tf.map(pt) if tf is not None else pt)
+            add(t, zv)
+
+        def polygon(pts, colour):
+            poly = QtWidgets.QGraphicsPolygonItem(
+                QtGui.QPolygonF([QtCore.QPointF(float(a), float(b)) for a, b in pts]))
+            poly.setBrush(pg.mkBrush(colour))
+            # Thin dark outline (cosmetic: 1 screen px at any zoom), so a pale
+            # glyph still reads over saturated pixels.
+            pen = pg.mkPen((0, 0, 0, 200), width=1)
+            pen.setCosmetic(True)
+            poly.setPen(pen)
+            return poly
+
+        # Boundaries: one polyline for the modules, a thicker one for the
+        # fixed (reference) module.
         xs, ys, fx, fy = [], [], [], []
         for k, y0, z0, sy, sz in rects:
             bx = [y0, y0 + sy, y0 + sy, y0, y0, np.nan]
             by = [z0, z0, z0 + sz, z0 + sz, z0, np.nan]
             (fx if k == fix else xs).extend(bx)
             (fy if k == fix else ys).extend(by)
-        tf = getattr(self._img_view, "_lab_tf", None)
         for px, py, pen in ((xs, ys, pg.mkPen((0, 220, 255, 170), width=1)),
                             (fx, fy, pg.mkPen((255, 150, 0, 230), width=2))):
-            if not px:
-                continue
-            item = pg.PlotDataItem(np.asarray(px, float), np.asarray(py, float),
-                                   pen=pen, connect="finite")
-            item.setZValue(20)
-            iv.addItem(item)
-            self._img_view.apply_lab_transform(item)
-            self._panel_id_items.append(item)
-        font = QtGui.QFont(); font.setBold(True); font.setPointSize(13)
+            if px:
+                add_data(pg.PlotDataItem(np.asarray(px, float), np.asarray(py, float),
+                                         pen=pen, connect="finite"), 20)
+
+        glyphs = dyz is not None and len(dyz) == len(rects)
+        # Ids: centred until there are glyphs to make room for, then in the
+        # module's corner.
         for k, y0, z0, sy, sz in rects:
-            colour = (255, 150, 0, 210) if k == fix else (255, 255, 255, 140)
-            txt = pg.TextItem(str(k), color=colour, anchor=(0.5, 0.5))
-            txt.setFont(font)
-            pt = QtCore.QPointF(y0 + 0.5 * sy, z0 + 0.5 * sz)
-            if tf is not None:
-                pt = tf.map(pt)
-            txt.setPos(pt)
-            txt.setZValue(21)
-            iv.addItem(txt)
-            self._panel_id_items.append(txt)
+            colour = (255, 150, 0, 220) if k == fix else (255, 255, 255, 150)
+            if glyphs:
+                add_text(str(k), y0 + 0.09 * sy, z0 + 0.86 * sz, colour, 10, True)
+            else:
+                add_text(str(k), y0 + 0.5 * sy, z0 + 0.5 * sz, colour, 13, True)
+        if not glyphs:
+            self._panel_id_note.setText(note)
+            return
+
+        mag = np.hypot(dyz[:, 0], dyz[:, 1])
+        m_max = float(mag.max()) if len(mag) else 0.0
+        t_max = float(np.abs(dth).max()) if len(dth) else 0.0
+        size = float(min(rects[0][3], rects[0][4]))
+        s_shift = 0.36 * size / m_max if m_max > 0 else 0.0
+        k_rot = 270.0 / t_max if t_max > 0 else 0.0
+        for k, y0, z0, sy, sz in rects:
+            cy, cz = y0 + 0.5 * sy, z0 + 0.5 * sz
+            if k == fix:
+                add_text("reference", cy, z0 + 0.14 * sz, (255, 150, 0, 220), 8)
+                continue
+            label = f"{mag[k]:.2f} px"
+            if mag[k] > 0 and s_shift > 0:
+                pts = shift_arrow_polygon(cy, cz, dyz[k, 0] * s_shift,
+                                          dyz[k, 1] * s_shift, size)
+                if pts is not None:
+                    add_data(polygon(pts, _shift_colour(mag[k] / m_max)), 23)
+            elif mag[k] == 0:
+                label = "no fits"
+            if t_max > 0:
+                label += f"   {dth[k]:+.3f}°"
+                arc = rotation_arc(cy, cz, 0.3 * size, dth[k] * k_rot)
+                if arc is not None:
+                    (ay, az), head = arc
+                    add_data(pg.PlotDataItem(ay, az, pen=pg.mkPen(
+                        (0, 0, 0, 170), width=4.5)), 23)       # outline
+                    add_data(pg.PlotDataItem(ay, az, pen=pg.mkPen(
+                        (210, 130, 255, 230), width=2.5)), 23)
+                    add_data(polygon(head, (210, 130, 255, 230)), 23)
+            add_text(label, cy, z0 + 0.14 * sz, (255, 255, 255, 210), 8)
+        short = [f"shift ×{s_shift:.0f}"]
+        bits = [f"shift ×{s_shift:.0f} (max {m_max:.2f} px)"]
+        if t_max > 0:
+            short.append(f"rotation ×{k_rot:.0f}")
+            bits.append(f"rotation ×{k_rot:.0f} (max {t_max:.3f}°)")
+        self._panel_id_note.setText(", ".join(short))
+        self._panel_id_note.setToolTip(
+            "Glyphs scaled up so they can be seen: " + "; ".join(bits)
+            + ". Each module's label gives the actual values.")
 
     def _select_closest_panel_preset(self):
         """On ticking Multi-panel: keep a layout that already covers the image
@@ -3872,8 +4038,22 @@ class CalibrationTab(QtWidgets.QWidget):
                     if Path(src).resolve() != dst.resolve():
                         shutil.copyfile(src, dst)
                     out["panel_shifts_path"] = str(dst)
-            except OSError as e:
-                self._log.append(f"[calibrate] Warning: couldn't copy the panel "
+                else:
+                    # A reopened project whose shifts file is gone: write
+                    # from whatever form the shifts came back in (lists, or
+                    # an older project's 4-decimal tensor text).
+                    from midas_gui.calib import panel_shift_arrays
+                    arrs = panel_shift_arrays(res)
+                    if arrs is not None:
+                        from midas_calibrate_v2.compat.to_v1 import write_panel_shifts_file
+                        n = len(arrs[0])
+                        write_panel_shifts_file(
+                            {"panel_delta_yz": arrs[0], "panel_delta_theta": arrs[1],
+                             "panel_delta_lsd": np.zeros(n),
+                             "panel_delta_p2": np.zeros(n)}, dst)
+                        out["panel_shifts_path"] = str(dst)
+            except Exception as e:
+                self._log.append(f"[calibrate] Warning: couldn't write the panel "
                                  f"shifts beside {Path(out_path).name} ({e}).")
         if out["panel_shifts_path"]:
             self._log.append(f"Panel shifts saved: {out['panel_shifts_path']}")
@@ -3943,10 +4123,12 @@ class CalibrationTab(QtWidgets.QWidget):
                 if not Path(tmpl_path).exists():
                     raise FileNotFoundError(f"Template not found: {tmpl_path}")
                 from midas_calibrate_v2.compat.to_v1 import ff_paramstest_from_auto_result
+                tmpl_text = Path(tmpl_path).read_text()   # out_path may be tmpl_path
                 ff_paramstest_from_auto_result(self._result, tmpl_path, out_path)
                 # Template's grid/shifts/residual-map/ImTransOpt lines replaced
                 # by the calibration's (see the helper).
-                finish_template_paramstest(self._result, out_path, sidecars=side)
+                finish_template_paramstest(self._result, out_path, sidecars=side,
+                                           template_text=tmpl_text)
                 mode = "from template"
             else:
                 from midas_gui.helpers import write_standalone_paramstest, geometry_file_keys

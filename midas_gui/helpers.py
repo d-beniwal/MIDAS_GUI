@@ -1763,6 +1763,22 @@ def apply_field_corrections(img: np.ndarray, *, dark=None, bright=None,
     return out
 
 
+def mask_fingerprint(mask):
+    """Cache-key identity of a detector mask: ``None``, or (shape, digest).
+
+    A detector map built for one mask must not be reused for another. The
+    key used to be (shape, masked-pixel count), which two different masks
+    share whenever a shape is moved or redrawn at the same size, so the
+    stale map was reused and the new mask never reached the integration.
+    """
+    if mask is None:
+        return None
+    import hashlib
+    bad = np.ascontiguousarray(np.asarray(mask) != 0)
+    return (tuple(bad.shape), hashlib.blake2b(np.packbits(bad).tobytes(),
+                                              digest_size=16).hexdigest())
+
+
 def reduce_frames_batched(batch_iter, method: str, *, dark=None, bright=None,
                           background=None, bright_mode: str = "divide"):
     """Project a frame stack (max/sum/mean) with each frame corrected
@@ -3233,7 +3249,8 @@ _GEOMETRY_FILE_KEYS = ("NPanelsY", "NPanelsZ", "PanelSizeY", "PanelSizeZ",
                        "ResidualCorrectionMap")
 
 
-def finish_template_paramstest(result, path, *, sidecars: Optional[dict] = None) -> None:
+def finish_template_paramstest(result, path, *, sidecars: Optional[dict] = None,
+                               template_text: Optional[str] = None) -> None:
     """Complete a paramstest written by ``ff_paramstest_from_auto_result``.
 
     That writer carries every template line it does not replace, which
@@ -3251,6 +3268,13 @@ def finish_template_paramstest(result, path, *, sidecars: Optional[dict] = None)
     ``sidecars``: ``{"panel_shifts_path", "residual_corr_bin_path"}`` the
     caller already wrote beside ``path`` (the Calibrate tab writes the shifts
     from the in-memory refined values); default: copy the result's files.
+
+    ``template_text``: the text of the file the paramstest was built from,
+    read BEFORE it was written (the output may be that same file). Only the values the
+    calibration owns may change; ``ff_paramstest_from_auto_result`` also strips
+    the template's ``RawFolder`` (it only writes one when handed a folder), so
+    those lines are restored from it, and ``Wavelength`` — which it carries
+    over stale — is set from the calibration.
     """
     if sidecars is None:
         sidecars = copy_geometry_sidecars(result, path)
@@ -3260,6 +3284,15 @@ def finish_template_paramstest(result, path, *, sidecars: Optional[dict] = None)
     lines = [ln for ln in p.read_text().splitlines()
              if not (ln.split()[:1] and ln.split()[0] in drop)]
     lines += [f"{k} {v}" for k, v in keys.items()]
+    wl = getattr(result, "wavelength_A", None)
+    if wl:
+        lines = [ln for ln in lines if ln.split()[:1] != ["Wavelength"]]
+        lines.append(f"Wavelength {float(wl):.10g}")
+    if template_text:
+        have = {ln.split()[0] for ln in lines if ln.split() and not ln.lstrip().startswith("#")}
+        if "RawFolder" not in have:
+            lines += [ln for ln in template_text.splitlines()
+                      if ln.split()[:1] == ["RawFolder"]]
     p.write_text("\n".join(lines) + "\n")
     set_paramstest_im_trans(path, getattr(result, "im_trans", None))
 
@@ -3351,9 +3384,10 @@ def _spec_from_result_ns(r_bin, eta_bin, r_min: Optional[float] = None,
     return _drop_missing_residual_map(spec)
 
 
-def _usable_residual_map(rcm, geom_path, NY, NZ) -> Optional[str]:
-    """The residual-correction map a geometry file names, as a readable path
-    of the right size, or ``None`` (with a note saying why).
+def _check_residual_map(rcm, geom_path, NY, NZ):
+    """``(path, problem)`` for the residual-correction map a geometry file
+    names: a readable path of the right size and ``None``, or ``None`` and a
+    one-line reason it can't be used.
 
     Resolved like ``PanelShiftsFile``: as written (absolute, or relative to
     the working directory, which is how the C DetectorMapper opens it), else
@@ -3365,27 +3399,46 @@ def _usable_residual_map(rcm, geom_path, NY, NZ) -> Optional[str]:
     otherwise complete geometry.
     """
     if not rcm:
-        return None
+        return None, None
     rcm = str(rcm)
     if not Path(rcm).is_file():
         beside = Path(geom_path).parent / Path(rcm).name
         if not beside.is_file():
-            print(f"[geometry] note: residual correction map {rcm} (named in "
-                  f"{Path(geom_path).name}) was not found, here or beside the "
-                  f"file — loading the geometry without it.", flush=True)
-            return None
+            return None, "file not found (as written or beside the calibration file)"
         rcm = str(beside)
     try:
         n = Path(rcm).stat().st_size // 8
         want = int(NY) * int(NZ) if NY and NZ else None
-    except (OSError, TypeError, ValueError):
-        return None
+    except (OSError, TypeError, ValueError) as e:
+        return None, f"unreadable ({e})"
     if want is not None and n != want:
-        print(f"[geometry] note: residual correction map {rcm} holds {n} "
-              f"values but the detector is {NY} x {NZ} = {want} pixels — "
-              f"ignoring it (it belongs to a different detector).", flush=True)
-        return None
-    return rcm
+        return None, (f"holds {n} values but the detector is {NY} x {NZ} = "
+                      f"{want} pixels (belongs to a different detector)")
+    return rcm, None
+
+
+def _usable_residual_map(rcm, geom_path, NY, NZ) -> Optional[str]:
+    """The residual-correction map a geometry file names, as a readable path
+    of the right size, or ``None`` (with a note printed saying why). See
+    :func:`_check_residual_map`."""
+    path, problem = _check_residual_map(rcm, geom_path, NY, NZ)
+    if problem:
+        print(f"[geometry] note: residual correction map {rcm} (named in "
+              f"{Path(geom_path).name}): {problem} — loading the geometry "
+              f"without it.", flush=True)
+    return path
+
+
+def calib_sidecar_warnings(fields: Optional[dict]) -> list:
+    """One-line warnings for every sidecar file (``PanelShiftsFile``,
+    ``ResidualCorrectionMap``) a calibration file names but that can't be
+    used — empty when there are none or all of them check out. Reads the
+    ``sidecars`` record :func:`geometry_fields_from_file` attaches."""
+    out = []
+    for label, sc in ((fields or {}).get("sidecars") or {}).items():
+        if sc.get("named") and sc.get("problem"):
+            out.append(f"{label} '{sc['named']}': {sc['problem']}")
+    return out
 
 
 def geometry_fields_from_file(path: str) -> dict:
@@ -3422,6 +3475,7 @@ def geometry_fields_from_file(path: str) -> dict:
         fields["im_trans"] = list(fields.get("im_trans") or [])
         fields["panel_layout"] = fields.get("panel_layout") or None
         ps = fields.get("panel_shifts_path") or None
+        ps_named = ps
         if ps and not Path(ps).is_file():
             # A bare filename (the v1/C DetectorMapper convention — resolved
             # relative to the working directory) or a stale absolute path
@@ -3433,9 +3487,28 @@ def geometry_fields_from_file(path: str) -> dict:
             if beside.is_file():
                 ps = str(beside)
         fields["panel_shifts_path"] = ps
-        fields["residual_corr_bin_path"] = _usable_residual_map(
-            fields.get("residual_corr_bin_path"), p,
-            fields.get("NrPixelsY"), fields.get("NrPixelsZ"))
+        ps_found = bool(ps) and Path(ps).is_file()
+        rcm_named = fields.get("residual_corr_bin_path") or None
+        rcm, rcm_problem = _check_residual_map(
+            rcm_named, p, fields.get("NrPixelsY"), fields.get("NrPixelsZ"))
+        if rcm_problem:
+            print(f"[geometry] note: residual correction map {rcm_named} (named "
+                  f"in {p.name}): {rcm_problem} — loading the geometry without "
+                  f"it.", flush=True)
+        fields["residual_corr_bin_path"] = rcm
+        # What the file itself says about its sidecars, and whether each one
+        # was found — the resolved paths above are None for a missing file,
+        # which on its own can't tell "not named" from "named but missing".
+        # Shown in the calibration-values popup and warned about on import.
+        fields["sidecars"] = {
+            label: {"named": str(named), "path": path,
+                    "problem": problem if named else None}
+            for label, named, path, problem in (
+                ("Panel shifts", ps_named, ps if ps_found else None,
+                 None if ps_found else "file not found (as written or beside the "
+                                 "calibration file)"),
+                ("Residual map", rcm_named, rcm, rcm_problem))
+            if named}
         return fields
 
     # ── calibration.json (GUI bare keys OR pipeline *_um/_px/_deg keys) ──
@@ -3730,17 +3803,45 @@ def render_calib_value_grid(grid: "QtWidgets.QGridLayout", note_label: "QtWidget
         ("Distortion", f"{n_dist} non-zero coeff" + ("s" if n_dist != 1 else "")),
         ("ImTransOpt", trans_txt),
     ]
+    # Sidecar files the calibration file names (panel shifts, residual map):
+    # shown only when named, with whether each one is actually usable.
+    sidecars = fields.get("sidecars") or {}
+    warn_rows = set()
+    for label, sc in sidecars.items():
+        if not sc.get("named"):
+            continue
+        name = Path(sc["named"]).name
+        if sc.get("problem"):
+            warn_rows.add(len(rows))
+            rows.append((label, f"⚠ {name} — {sc['problem']}"))
+        else:
+            rows.append((label, f"✓ {name}"))
+    warnings = calib_sidecar_warnings(fields)
+    if warnings:
+        note_label.setText(note + "\n⚠ " + "\n⚠ ".join(warnings))
     ncols = 2
-    per = (len(rows) + ncols - 1) // ncols
+    n_grid = len(rows) - len(sidecars)
+    per = (n_grid + ncols - 1) // ncols
     for i, (k, v) in enumerate(rows):
-        col, row = divmod(i, per)
+        if i < n_grid:
+            col, row = divmod(i, per)
+            span = 1
+        else:   # sidecar rows: full width under the grid (paths are long)
+            col, row = 0, per + (i - n_grid)
+            span = ncols * 2 - 1
         kl = QtWidgets.QLabel(k + ":")
         kl.setStyleSheet(f"color:{S.MUTED};font-size:10px")
         vl = QtWidgets.QLabel(v)
-        vl.setStyleSheet(f"font-family:{S.MONO_CSS};font-size:10px")
+        color = (f"color:{getattr(S, 'WARN', '#e0a030')};"
+                 if i in warn_rows else "")
+        vl.setStyleSheet(f"{color}font-family:{S.MONO_CSS};font-size:10px")
         vl.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        if i >= n_grid:
+            sc = list(sidecars.values())[i - n_grid]
+            vl.setToolTip(f"Named in file: {sc['named']}\n"
+                          f"Resolved to: {sc.get('path') or '(not usable)'}")
         grid.addWidget(kl, row, col * 2, QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-        grid.addWidget(vl, row, col * 2 + 1, QtCore.Qt.AlignVCenter)
+        grid.addWidget(vl, row, col * 2 + 1, 1, span, QtCore.Qt.AlignVCenter)
     grid.setColumnStretch(ncols * 2 + 1, 1)
 
 
