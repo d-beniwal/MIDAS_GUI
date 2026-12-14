@@ -3702,6 +3702,21 @@ def resolve_calibration_fields(calib_result, use_file: bool, file_path: str, *,
         "distortion": getattr(r, "distortion", {}) or {},
         "im_trans": list(getattr(r, "im_trans", []) or []),
     }
+    # Same "sidecars" record a calibration file gets, so the popup shows that
+    # a tiled calibration's panel shifts / residual map travel with it (the
+    # spec and the background-job paramstest both carry them).
+    sidecars = {}
+    for label, attr, needs_layout in (
+            ("Panel shifts", "panel_shifts_path", True),
+            ("Residual map", "residual_corr_bin_path", False)):
+        named = getattr(r, attr, None)
+        if not named or (needs_layout and not getattr(r, "panel_layout", None)):
+            continue
+        ok = Path(str(named)).is_file()
+        sidecars[label] = {"named": str(named), "path": str(named) if ok else None,
+                           "problem": None if ok else "file not found"}
+    if sidecars:
+        fields["sidecars"] = sidecars
     return fields, f"From {source_label}."
 
 
