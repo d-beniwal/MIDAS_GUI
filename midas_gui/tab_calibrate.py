@@ -699,11 +699,10 @@ class CalibrationTab(QtWidgets.QWidget):
         # ticking only this lets a known detector distortion be fixed as a
         # starting point while BC/Lsd still auto-seed.
         self._seed_en_dist = QtWidgets.QCheckBox("Distortion")
-        self._seed_dist_btn = QtWidgets.QToolButton(); self._seed_dist_btn.setText("…")
-        self._seed_dist_btn.setToolTip(
-            "Enter starting values for individual distortion coefficients "
-            "(iso_R2/4/6, per-fold amplitude/phase).")
-        self._seed_dist_btn.clicked.connect(self._edit_seed_distortion)
+        # Plain read-only text: how many coefficients the fit may move. The
+        # "Distortion" button owns the selection; this is not clickable.
+        self._seed_dist_btn = QtWidgets.QLabel("0/15")
+        self._seed_dist_btn.setAlignment(QtCore.Qt.AlignCenter)
         self._seed_enables = (self._seed_en_bc, self._seed_en_lsd,
                               self._seed_en_tx, self._seed_en_ty, self._seed_en_tz,
                               self._seed_en_dist)
@@ -842,6 +841,7 @@ class CalibrationTab(QtWidgets.QWidget):
             on_distortion_clicked=self._edit_distortion_coeffs,
             on_limits_changed=self._on_limits_changed, parent=self)
         self._dist_btn = self._param_table.dist_count_lbl
+        self._dist_btn.hide()   # count now shown beside the Distortion row
         self._param_table.set_refine_boxes(
             {"Wavelength": self._ref_wl, "BC": self._ref_bc, "Lsd": self._ref_lsd, "tx": self._ref_tx,
              "ty": self._ref_ty, "tz": self._ref_tz,
@@ -1984,6 +1984,8 @@ class CalibrationTab(QtWidgets.QWidget):
         self._dist_btn.setToolTip(
             f"Refining {n} of 15 distortion coefficients — click "
             "\"Distortion\" to choose which (η-fold presets available).")
+        if hasattr(self, "_seed_dist_btn"):
+            self._seed_dist_btn.setText(f"{n}/15")
         self._update_refine_summary()
 
     def _on_refine_flags_changed(self, *_args):
@@ -2744,12 +2746,14 @@ class CalibrationTab(QtWidgets.QWidget):
     def _update_seed_dist_label(self):
         """How many coefficients carry a starting value, on the button that
         edits them — the seed counterpart of _update_dist_label."""
-        n = len(self._seed_dist)
         self._seed_en_dist.setText("")
-        self._seed_dist_btn.setText(f"{n}/15" if n else "…")
+        n = (len(self._dist_coeffs)
+             if getattr(self, "_ref_dist", None) is not None
+             and self._ref_dist.isChecked() else 0)
+        self._seed_dist_btn.setText(f"{n}/15")
         self._seed_dist_btn.setToolTip(
-            f"{n} of 15 distortion coefficients have a starting value — "
-            "click to enter them (iso_R2/4/6, per-fold amplitude/phase).")
+            f"{n} of 15 distortion coefficients selected for refinement — "
+            "click \"Distortion\" to choose which.")
         # _seed_dist has no widget of its own, so this is the one place its
         # size changes — and the summary line quotes that count.
         self._update_seed_summary()
@@ -3121,7 +3125,6 @@ class CalibrationTab(QtWidgets.QWidget):
         self._refc_card.setVisible(True)
         self._sync_limits_mode(is_dsp)
         self._dist_row.setVisible(not is_dsp)
-        self._dist_btn.setVisible(not is_dsp)
         self._build_rc.setVisible(not is_dsp)
         self._refc_card.setToolTip(
             "Distortion and residual-map refinement need a full-image forward "
