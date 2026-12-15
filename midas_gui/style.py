@@ -612,4 +612,8 @@ def collapse_when_unchecked(grp):
             if w.parent() is grp:
                 w.setVisible(bool(on))
     grp.toggled.connect(_apply)
+    # Anything that sets the tick with signals blocked (project restore:
+    # helpers.apply_dict_to_widgets) must call this, or the box reads
+    # "ticked" with its body still collapsed.
+    grp._sync_collapse = lambda: _apply(grp.isChecked())
     _apply(grp.isChecked())

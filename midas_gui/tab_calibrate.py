@@ -1303,6 +1303,27 @@ class CalibrationTab(QtWidgets.QWidget):
         rl.addWidget(self._r_diag)
         rl.addStretch(1)
         bot.addTab(res_w, "Results")
+        # Panel Shifts tab: only present while the result on screen refined
+        # module shifts (see _refresh_panel_shifts_tab).
+        self._ps_tab = QtWidgets.QWidget()
+        _psl = QtWidgets.QVBoxLayout(self._ps_tab)
+        _psl.setContentsMargins(10, 8, 10, 8); _psl.setSpacing(6)
+        self._ps_summary = QtWidgets.QLabel("")
+        self._ps_summary.setWordWrap(True)
+        self._ps_summary.setStyleSheet(f"color:{S.MUTED};font-size:11px")
+        _psl.addWidget(self._ps_summary)
+        self._ps_table = QtWidgets.QTableWidget(0, 7)
+        self._ps_table.setHorizontalHeaderLabels(
+            ["Module", "Col (Y)", "Row (Z)", "dY (px)", "dZ (px)",
+             "|shift| (px)", "dθ (°)"])
+        self._ps_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self._ps_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self._ps_table.setAlternatingRowColors(True)
+        self._ps_table.verticalHeader().setVisible(False)
+        self._ps_table.horizontalHeader().setSectionResizeMode(
+            QtWidgets.QHeaderView.Stretch)
+        _psl.addWidget(self._ps_table, 1)
+        self._ps_shown = False
         self._log = LogPanel()
         bot.addTab(self._log, "Log")
         # Let the Log text fill its whole tab page (no small 120px cap here).
@@ -1487,6 +1508,55 @@ class CalibrationTab(QtWidgets.QWidget):
         if arrs is None:
             return None, None, None, "module shifts of this result unreadable"
         return arrs[0], arrs[1], int(getattr(res, "fix_panel_id", 0) or 0), ""
+
+    def _refresh_panel_shifts_tab(self, result=None):
+        """Show/hide the "Panel Shifts" tab for ``result`` (default: the fit
+        on screen). Present only when that result refined module shifts; the
+        table lists every module's shift (px) and rotation (°), module ids as
+        the backend numbers them (id = iy × n_z + iz)."""
+        if not hasattr(self, "_ps_tab"):
+            return
+        from midas_gui.calib import panel_shift_arrays
+        res = result if result is not None else (self._calib_result or self._result)
+        pl = getattr(res, "panel_layout", None) if res is not None else None
+        arrs = None
+        if pl:
+            try:
+                arrs = panel_shift_arrays(res)
+            except Exception:
+                arrs = None
+        bot = self._bot_tabs
+        idx = bot.indexOf(self._ps_tab)
+        if arrs is None:
+            if idx >= 0:
+                bot.removeTab(idx)
+            self._ps_table.setRowCount(0)
+            return
+        dyz, dth = arrs
+        n_z = int(pl["n_z"]); fix = int(getattr(res, "fix_panel_id", 0) or 0)
+        mag = np.hypot(dyz[:, 0], dyz[:, 1])
+        self._ps_table.setRowCount(len(dyz))
+        bold = QtGui.QFont(self._ps_table.font()); bold.setBold(True)
+        for i in range(len(dyz)):
+            cells = [str(i), str(i // n_z), str(i % n_z),
+                     f"{dyz[i, 0]:+.4f}", f"{dyz[i, 1]:+.4f}",
+                     f"{mag[i]:.4f}", f"{dth[i]:+.4f}"]
+            for c, txt in enumerate(cells):
+                it = QtWidgets.QTableWidgetItem(txt)
+                it.setTextAlignment(QtCore.Qt.AlignCenter)
+                if i == fix:
+                    it.setFont(bold)
+                    it.setToolTip("Fixed (reference) module: held at zero shift.")
+                self._ps_table.setItem(i, c, it)
+        worst = int(np.argmax(mag))
+        self._ps_summary.setText(
+            f"{len(dyz)} modules ({int(pl['n_y'])} × {n_z}), reference module "
+            f"{fix} (bold, held at zero). Largest shift: module {worst}, "
+            f"{mag[worst]:.3f} px; RMS {float(np.sqrt(np.mean(mag ** 2))):.3f} px; "
+            f"largest rotation {float(np.max(np.abs(dth))):.3f}°. "
+            "Positive dY/dZ move the module's pixels toward +Y/+Z.")
+        if idx < 0:
+            bot.insertTab(bot.indexOf(self._log), self._ps_tab, "Panel Shifts")
 
     def _update_panel_id_overlay(self, *_):
         """Draw (or clear) the module boundaries and ids over the image and,
@@ -3630,6 +3700,7 @@ class CalibrationTab(QtWidgets.QWidget):
         self._to_view_btn.setEnabled(True)
         self._save_json_btn.setEnabled(True)
         self._save_ps_btn.setEnabled(True)
+        self._refresh_panel_shifts_tab(result)
         self._log.append(f"Done — Lsd={result.Lsd/1000:.3f} mm"
                          + (f"  strain={s:.0f} µε" if s else ""))
         tiled = getattr(result, "_tiled_summary", "")
@@ -4292,6 +4363,9 @@ class CalibrationTab(QtWidgets.QWidget):
         if "pipeline" in fields:
             fields["pipeline"] = restored_pipeline_label(fields["pipeline"])
         apply_dict_to_widgets(self._state_widgets(), fields)
+        # The restore re-showed every child of the Multi-panel card; the size
+        # note then decides for itself whether it is needed.
+        self._update_panel_size_note()
         # apply_dict_to_widgets restores "thr_check" with signals blocked, so
         # the threshold editor's editable/visual state never resyncs on its
         # own — do it explicitly (its actual points are restored below, once
@@ -4421,6 +4495,7 @@ class CalibrationTab(QtWidgets.QWidget):
             self._save_ps_btn.setEnabled(True)
         except Exception:
             pass
+        self._refresh_panel_shifts_tab(result)
         try:
             self._draw_rings(result)
         except Exception:

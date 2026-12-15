@@ -3919,6 +3919,14 @@ def apply_dict_to_widgets(widgets: dict, data: dict) -> None:
             pass
         finally:
             w.blockSignals(False)
+        # Signals were blocked, so a collapse-when-unchecked group box never
+        # saw its tick change: re-expand/collapse its body to match.
+        sync = getattr(w, "_sync_collapse", None)
+        if sync is not None:
+            try:
+                sync()
+            except Exception:
+                pass
     # Restore the Transforms tick order (the loop above ran with signals
     # blocked, so the click-order list hasn't seen the new checked states).
     # A state saved before the order was recorded has no key — the refresh
