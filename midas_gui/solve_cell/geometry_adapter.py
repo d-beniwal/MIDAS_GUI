@@ -100,20 +100,20 @@ def raw_pixels_to_qlab(snap: PanelSnapshot, rows, cols) -> np.ndarray:
     return q.detach().cpu().numpy()
 
 
-def qlab_to_sample(qlab: np.ndarray, omega_deg) -> np.ndarray:
+def qlab_to_sample(qlab: np.ndarray, omega_deg, wedge_deg: float = 0.0) -> np.ndarray:
     import torch
     from midas_defect.geometry import qlab_to_qsample
     q = torch.as_tensor(np.asarray(qlab, float))
     om = torch.deg2rad(torch.as_tensor(np.broadcast_to(np.asarray(omega_deg, float), (len(q),)).copy()))
-    return qlab_to_qsample(q, om).detach().cpu().numpy()
+    return qlab_to_qsample(q, om, float(np.deg2rad(wedge_deg))).detach().cpu().numpy()
 
 
-def sample_to_qlab(qsample: np.ndarray, omega_deg) -> np.ndarray:
+def sample_to_qlab(qsample: np.ndarray, omega_deg, wedge_deg: float = 0.0) -> np.ndarray:
     import torch
     from midas_defect.geometry import qsample_to_qlab
     q = torch.as_tensor(np.asarray(qsample, float))
     om = torch.deg2rad(torch.as_tensor(np.broadcast_to(np.asarray(omega_deg, float), (len(q),)).copy()))
-    return qsample_to_qlab(q, om).detach().cpu().numpy()
+    return qsample_to_qlab(q, om, float(np.deg2rad(wedge_deg))).detach().cpu().numpy()
 
 
 def qlab_to_raw_pixels(snap: PanelSnapshot, qlab: np.ndarray):

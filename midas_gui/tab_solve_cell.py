@@ -253,7 +253,7 @@ class PanelCard(QtWidgets.QWidget):
         self._ome_end.setToolTip(
             "Omega (degrees) at the last frame of the scan, as run. Together "
             "with start omega and omega step it fixes the last frame idx.")
-        self._ome_step = _fspin(-10.0, 10.0, 4, 0.0)
+        self._ome_step = _fspin(-10.0, 10.0, 6, 0.0)
         self._ome_step.setToolTip(
             "Degrees of rotation per frame, used to extend omega away from "
             "the first frame in both directions. Default: 0.0°.")
@@ -270,7 +270,10 @@ class PanelCard(QtWidgets.QWidget):
             "text-decoration:underline }")
         self._ome_first_btn.setToolTip(
             "Click to auto-detect the first frame idx from the file's own "
-            "per-frame omega values (pick the omega field in the dialog).")
+            "per-frame omega values (pick the omega field in the dialog). The "
+            "readback is fitted against the detector frame counter, which also "
+            "sets omega step (fitted slope) and start omega (fitted value at the "
+            "first frame).")
         self._ome_first_btn.clicked.connect(self._auto_detect_first_idx)
         self._ome_last_lbl = QtWidgets.QLabel()
         self._ome_last_lbl.setWordWrap(True)
@@ -375,11 +378,25 @@ class PanelCard(QtWidgets.QWidget):
         if not field:
             self._warn_or_record("Solve Cell", "Pick an omega field first.")
             return False
+        start, end = self._ome_start.value(), self._ome_end.value()
         try:
-            first_idx, _last, _deg = detect_omega_frame_range(
-                path, field, self._ome_start.value(), self._ome_end.value())
+            first_idx, _last, _deg = detect_omega_frame_range(path, field, start, end)
         except Exception as e:
             self._warn_or_record("Detect failed", str(e), critical=True); return False
+        # Fit the readback against the detector frame counter (omega_map): the step is the fitted
+        # slope (not the readback refresh jump) and start omega the fitted value at the first frame.
+        try:
+            from midas_gui.solve_cell import omega_map
+            arr = omega_map.read_scan_arrays(path, field)
+            cnt = arr["counter"] if (arr["counter"] is not None
+                                     and arr["counter"].size == arr["readback"].size) else None
+            m = omega_map.omega_mapping(arr["readback"], cnt, start=start, end=end)
+            first_idx = m["first_idx"]
+            self._ome_step.setValue(round(m["step"], 6))
+            self._ome_start.setValue(round(m["ref_deg"], 3))
+            self._ome_fit = {k: m[k] for k in ("step", "ref_deg", "first_idx", "last_idx", "counter")}
+        except Exception:
+            self._ome_fit = None       # too few in-range frames to fit: plain in-range detection
         self._ome_field = field
         self._ome_first_idx.setValue(first_idx)
         return True

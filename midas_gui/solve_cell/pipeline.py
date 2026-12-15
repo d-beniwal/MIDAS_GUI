@@ -470,7 +470,17 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
     frames[is_sentinel] = 0.0
     frames = _apply_stack_corrections(frames, cfg.get("corrections", {}))
 
-    omega_deg_all = ref_deg + np.arange(n_frames_total) * step
+    per_frame = geom_cfg.get("omega_deg_per_frame")
+    if per_frame is not None:
+        # fitted mapping (omega_map): omega of every loaded frame, dropped frames included
+        per_frame = np.asarray(per_frame, float).ravel()
+        if per_frame.size != n_frames_loaded:
+            raise ValueError(f"omega_deg_per_frame has {per_frame.size} entries for "
+                             f"{n_frames_loaded} loaded frames")
+        omega_deg_all = per_frame[idx_loaded[omega_window_mask]]
+    else:
+        omega_deg_all = ref_deg + np.arange(n_frames_total) * step
+    wedge_deg = float(geom_cfg.get("wedge_deg", 0.0) or 0.0)
 
     live_cfg = cfg.get("live_frames", {})
     live_mask, _maxima = live_frames(frames, frac_of_median=live_cfg.get(
@@ -510,8 +520,8 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
         px_um=geom_cfg["px_um"], wavelength_A=geom_cfg["wavelength_A"],
         n_pix_y=geom_cfg["nrpixels_y"], n_pix_z=geom_cfg["nrpixels_z"],
         omega_first_deg=ref_deg, omega_step_deg=step,
-        n_frames=len(frames), tx_deg=0.0,
-        ty_deg=geom_cfg.get("ty", 0.0), tz_deg=geom_cfg.get("tz", 0.0),
+        n_frames=len(frames), tx_deg=float(geom_cfg.get("tx", 0.0) or 0.0),
+        ty_deg=geom_cfg.get("ty", 0.0), tz_deg=geom_cfg.get("tz", 0.0), wedge_deg=wedge_deg,
     )
     # Geometry is in the calibration's (im_trans-transformed) frame; frames,
     # mask and blobs are raw. Bring the angle maps into the raw frame.
@@ -611,7 +621,7 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
         cols_c, rows_c = _map_index_points(cols, rows, frames.shape[1:], im_trans)
         qlab = pixel_to_qlab(rows_c, cols_c, geom, device="cpu")
         omega_rad = torch.deg2rad(torch.as_tensor(spot_omega_deg, dtype=qlab.dtype))
-        qsample = qlab_to_qsample(qlab, omega_rad).detach().cpu().numpy()
+        qsample = qlab_to_qsample(qlab, omega_rad, math.radians(wedge_deg)).detach().cpu().numpy()
         qlab_np = qlab.detach().cpu().numpy()
 
         q_norm = np.linalg.norm(qsample, axis=1)
@@ -635,6 +645,8 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
         "n_masked_px": n_masked, "n_masked_px_total": int(mask.size),
         "n_sectors": int(bg_choice.n_sectors), "counts": counts, "n_spots": len(spots),
         "im_trans": im_trans, "warnings": list(ingest_warnings),
+        "tx_deg": float(geom_cfg.get("tx", 0.0) or 0.0), "wedge_deg": wedge_deg,
+        "omega_mapping": "per_frame" if per_frame is not None else "ref_step",
     }
 
     panel_dir = cfg.get("panel_dir")

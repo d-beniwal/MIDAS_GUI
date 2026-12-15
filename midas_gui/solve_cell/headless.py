@@ -36,10 +36,14 @@ Spec (all paths absolute or relative to the CWD)::
       "data_path": "...h5", "dataset": "entry/data/data",
       "frame_range": [start, stop] | null,    # stop exclusive, file frame indices
       "calibration": "...instr.json|paramstest|.poni",
-      "omega": {"start": -30.0, "end": 29.0, "step": 0.1,
-                "first_idx": 38,             # file frame index; omit to auto-detect (needs "field")
+      "omega": {"start": -30.0, "end": 29.0,       # commanded scan range
                 "field": "entry/instrument/sample_stage/omega",
-                "ref_from_field": false},    # true: omega at first_idx = measured field value
+                "mode": "fit" | "nominal",   # default: "fit" when field is given and step/first_idx are not
+                # fit: readback fitted against the frame counter (counter_field, default NDArrayUniqueId);
+                #      step, first/last frame and per-frame omega from the fit (omega_map), clip_deg 0.5
+                # nominal: omega = start + (frame - first_idx) * step
+                "step": 0.1, "first_idx": 38,  # nominal only; first_idx omitted -> first in-range frame
+                "ref_from_field": false},    # nominal: true -> omega at first_idx = measured field value
       # ... or several (pooled across panels, like the tab):
       "panels": [{"panel_id": 1, "data_path":..., "calibration":..., "omega": {...}, ...}, ...],
 
@@ -59,7 +63,17 @@ Spec (all paths absolute or relative to the CWD)::
       "material_filter": {"enabled": true,
                           "materials": ["Diamond" | {Material fields...}],   # default Diamond
                           "n_mc": 200000, "rng_seed": 0},
+      "instrument": {"apply_tx": true,           # use the calibration's tx (was always dropped before)
+                     "wedge_deg": null,          # null -> calibration's Wedge (MIDAS param files), else 0
+                     "omega_offsets": {"groups": {"run2": -0.6}, "panels": {"3": 0.1}}},  # known, added to omega
+      "align": {"enabled": true,                 # pooled runs: omega offsets between groups of panels
+                "group_by": "run" | "side" | "none",   # run = inferred from frame timestamps (fallback side)
+                "groups": {"1": "A"},            # explicit overrides
+                "n_domains": 3, "tol": 0.15, "ang_tol_deg": 0.25, "max_shift_deg": 2.0, "grid_step_deg": 0.02,
+                "panel_test": {"enabled": true, "max_shift_deg": 0.5, "min_spots": 10, "n_sigma": 3,
+                               "min_abs_deg": null}},   # gated per-panel offsets; null = half the omega step
       "index": {"method": "ab_initio" | "known_cell",
+                "max_domains": 1,                # >1: index again on the leftover pool (more grains)
                 "sigma_g": 0.005, "min_reflections": 20, "tol": 0.15,
                 "known_cell": {"cell": [a,b,c,alpha,beta,gamma], "space_group": 1,
                                "tol": 0.15, "n_search": 200000, "min_accept": 20}},
@@ -77,6 +91,9 @@ Result::
      "indexed_fraction": float | None, "n_reflections": int | None,
      "n_spots": int, "n_candidates": int, "n_panels": int,
      "omega": {panel_id: {...resolved mapping...}}, "timings": {stage: seconds},
+     "groups": {panel_id: {group, side, t_first, known_offset_deg}}, "group_source": str,
+     "alignment": {group_offsets, group_sigma, panel_screen, panel_offsets, ...},
+     "domains": [{label, n_indexed, cell, rms_drlv, UB, per_panel}],
      "warnings": [...], "log_tail": [...]}
 
 ``no_solution`` = the pipeline ran but indexing found no cell (the project is
@@ -98,6 +115,7 @@ from typing import Callable, Optional
 import numpy as np
 
 from . import pipeline as solve_pipeline
+from . import omega_map
 
 DEFAULT_DATASET = "entry/data/data"
 _PREVIEW_ARRAYS = ("mask", "background_subtracted", "background_subtracted_max_projection")
@@ -276,16 +294,109 @@ def _load_calibration(path: str) -> dict:
     return geometry, record, float(g.get("tx") or 0.0)
 
 
-def resolve_omega(data_path: str, om: dict, frame_range, n_file_frames: int) -> dict:
-    """The panel's omega mapping in FILE frame indices:
-    ``omega(frame) = ref_deg + (frame - first_idx) * step``, valid for
-    ``first_idx <= frame <= last_idx``. ``first_idx`` auto-detected (first
-    frame whose ``field`` omega lies in [start, end], same rule as
-    ``helpers.detect_omega_frame_range``) when not given."""
+def _calib_wedge(calib_record: dict) -> float:
+    """``Wedge`` from a MIDAS parameter-file calibration (0 when absent or not a text file)."""
+    import re
+    m = re.search(r"^\s*Wedge\s+([-+0-9.eE]+)", calib_record.get("file_text") or "", re.M)
+    return float(m.group(1)) if m else 0.0
+
+
+def _scan_times(path) -> tuple:
+    """(first, last) frame time (Unix s) from the areaDetector timestamps, or (None, None)."""
     import h5py
+    try:
+        with h5py.File(str(path), "r") as f:
+            if omega_map.TS_SEC_FIELD in f and omega_map.TS_NSEC_FIELD in f:
+                t = (np.asarray(f[omega_map.TS_SEC_FIELD][()], float)
+                     + 1e-9 * np.asarray(f[omega_map.TS_NSEC_FIELD][()], float))
+            elif omega_map.TS_FLOAT_FIELD in f:
+                t = np.asarray(f[omega_map.TS_FLOAT_FIELD][()], float)
+            else:
+                return None, None
+    except OSError:
+        return None, None
+    t = t.ravel()
+    if not t.size or not np.isfinite(t).all() or t.max() <= 0:
+        return None, None
+    return float(t.min() + omega_map.EPICS_EPOCH_OFFSET_S), float(t.max() + omega_map.EPICS_EPOCH_OFFSET_S)
+
+
+def resolve_groups(spec: dict, panel_info: dict) -> tuple:
+    """``{panel: group}`` and how it was decided.
+
+    ``align.group_by``: ``"run"`` (default; acquisition runs inferred from the frame timestamps --
+    the 3-ID-C area-detector files carry no run id), ``"side"`` (side of the beam, from each
+    calibration), ``"none"`` (one group). Runs fall back to sides when a panel has no timestamps.
+    ``align.groups`` ({panel: name}) overrides any panel."""
+    a = spec.get("align") or {}
+    by = a.get("group_by", "run")
+    if by not in ("run", "side", "none"):
+        raise SpecError(f"align.group_by must be 'run', 'side' or 'none', got {by!r}")
+    source = by
+    if by == "run":
+        times = {pid: (i["t_first"], i["t_last"]) for pid, i in panel_info.items()}
+        g = omega_map.infer_run_groups(times, float(a.get("gap_factor", omega_map.RUN_GAP_FACTOR_DEFAULT)))
+        if len(g) == len(panel_info):
+            groups, source = g, "run (inferred from frame timestamps)"
+        else:
+            groups, source = {pid: i["side"] for pid, i in panel_info.items()}, "side (no timestamps)"
+    elif by == "side":
+        groups = {pid: i["side"] for pid, i in panel_info.items()}
+    else:
+        groups = {pid: "all" for pid in panel_info}
+    for k, v in (a.get("groups") or {}).items():
+        if int(k) in groups:
+            groups[int(k)] = str(v)
+            source += " + explicit"
+    return groups, source
+
+
+def resolve_omega(data_path: str, om: dict, frame_range, n_file_frames: int) -> dict:
+    """The panel's omega mapping in FILE frame indices, valid for ``first_idx <= frame <= last_idx``.
+
+    Two modes (``om["mode"]``):
+
+    * ``"fit"`` -- default when ``field`` is given and neither ``step`` nor ``first_idx`` is: the
+      readback is fitted against the detector frame counter (``counter_field``, default
+      ``NDArrayUniqueId``; file index if absent) over the frames inside ``[start, end]``
+      (:func:`omega_map.omega_mapping`). ``step`` = fitted slope, ``first_idx``/``last_idx`` = first/
+      last frame whose fitted omega is inside the range, ``ref_deg`` = fitted omega at ``first_idx``,
+      and every frame gets the line's value at its counter (``omega_per_frame``), so dropped frames
+      are handled. ``clip_deg`` (0.5) sets the outlier clip.
+    * ``"nominal"`` -- ``omega(frame) = ref_deg + (frame - first_idx) * step`` (the GUI's mapping):
+      ``first_idx`` auto-detected (first frame whose ``field`` omega lies in [start, end]) when not
+      given; ``step`` from a line fit of the readback when not given; ``ref_deg`` = ``start`` unless
+      ``ref_from_field``.
+    """
+    import h5py
+    from . import omega_map
     start, end = float(om["start"]), float(om["end"])
     field = om.get("field") or ""
     lo_f, hi_f = (0, n_file_frames) if frame_range is None else frame_range
+    mode = om.get("mode") or ("fit" if field and om.get("step") is None and om.get("first_idx") is None
+                              else "nominal")
+    if mode not in ("fit", "nominal"):
+        raise SpecError(f"omega.mode must be 'fit' or 'nominal', got {mode!r}")
+    if mode == "fit":
+        if not field:
+            raise SpecError("omega.mode 'fit' needs omega.field (the per-frame readback)")
+        try:
+            arr = omega_map.read_scan_arrays(
+                data_path, field, om.get("counter_field", omega_map.UID_FIELD_DEFAULT))
+        except KeyError as exc:
+            raise SpecError(str(exc)) from None
+        cnt = arr["counter"]
+        if cnt is not None and cnt.size != arr["readback"].size:
+            cnt = None
+        try:
+            m = omega_map.omega_mapping(arr["readback"], cnt, start=start, end=end,
+                                        frame_range=(lo_f, hi_f),
+                                        clip_deg=float(om.get("clip_deg", omega_map.CLIP_DEG_DEFAULT)))
+        except ValueError as exc:
+            raise SpecError(f"omega fit: {exc}") from None
+        m.update({"field": field, "t_first": arr["t_first"], "t_last": arr["t_last"]})
+        return m
+
     measured = None
     omega_arr = None
     if field:
@@ -313,21 +424,22 @@ def resolve_omega(data_path: str, om: dict, frame_range, n_file_frames: int) -> 
     if step is None:
         if omega_arr is None:
             raise SpecError("omega.step is required when no omega.field is given")
-        seg = omega_arr[first:hi_f]
-        seg = seg[(seg >= min(start, end)) & (seg <= max(start, end))]
-        d = np.diff(seg)
-        d = d[np.abs(d) > 1e-6]
-        if d.size == 0:
+        # slope of a line through the in-range readbacks; NOT the median readback difference,
+        # which measures the readback refresh jump when it updates slower than the frame rate
+        lo, hi = (start, end) if start <= end else (end, start)
+        win = np.arange(first, hi_f)
+        win = win[(omega_arr[win] >= lo) & (omega_arr[win] <= hi)]
+        if win.size < 3:
             raise SpecError("cannot estimate omega.step from the field; pass it explicitly")
-        step = float(np.median(d))
+        step = omega_map.fit_omega_line(omega_arr, np.arange(omega_arr.size, dtype=float), win)["slope"]
     step = float(step)
     ref = measured if (om.get("ref_from_field") and measured is not None) else start
     if step == 0.0:
         raise SpecError("omega.step is 0 -- every frame would get the same omega")
     n = int(round((end - start) / step))
     last = first + max(n, 0)
-    return {"start": start, "end": end, "step": step, "first_idx": first, "last_idx": last,
-            "ref_deg": float(ref), "field": field, "measured_first_deg": measured}
+    return {"mode": "nominal", "start": start, "end": end, "step": step, "first_idx": first,
+            "last_idx": last, "ref_deg": float(ref), "field": field, "measured_first_deg": measured}
 
 
 def _stage_fields(spec: dict, blobs: dict, mask: dict, index_cfg: dict, mf_state: dict,
@@ -480,7 +592,19 @@ def _build_panel(p: dict, spec: dict, mask_cfg: dict, live_cfg: dict, blobs_cfg:
     if not (lo <= om["first_idx"] < hi):
         raise SpecError(f"panel {pid}: omega first_idx {om['first_idx']} lies outside the "
                         f"loaded frames [{lo}, {hi})")
+    per_frame = om.pop("omega_per_frame", None)
+    if per_frame is not None and om.get("step") is not None:
+        om["note"] = "omega fitted against the frame counter (omega_map)"
     result["omega"][str(pid)] = om
+    inst = spec.get("instrument") or {}
+    wedge = inst.get("wedge_deg")
+    if wedge is None:
+        wedge = _calib_wedge(calib_record)
+    wedge = float(wedge or 0.0)
+    tx_used = float(tx) if inst.get("apply_tx", True) else 0.0
+    t_first, t_last = om.get("t_first"), om.get("t_last")
+    if t_first is None:
+        t_first, t_last = _scan_times(p["data_path"])
     if not geometry["im_trans_in_file"]:
         result["warnings"].append(
             f"panel {pid}: calibration does not declare im_trans; none applied")
@@ -488,12 +612,17 @@ def _build_panel(p: dict, spec: dict, mask_cfg: dict, live_cfg: dict, blobs_cfg:
     geometry_run = dict(geometry)
     geometry_run.update({
         "omega_ref_frame_idx": om["first_idx"] - lo, "omega_ref_deg": om["ref_deg"],
-        "omega_last_frame_idx": om["last_idx"] - lo, "omega_step_deg": om["step"]})
+        "omega_last_frame_idx": om["last_idx"] - lo, "omega_step_deg": om["step"],
+        "tx": tx_used, "wedge_deg": wedge})
+    if per_frame is not None:
+        geometry_run["omega_deg_per_frame"] = np.asarray(per_frame, float)[lo:hi]
     # ...but the record keeps file indices (what the GUI would show/reload)
     geometry_rec = dict(geometry)
     geometry_rec.update({
         "omega_ref_frame_idx": om["first_idx"], "omega_ref_deg": om["ref_deg"],
-        "omega_last_frame_idx": om["last_idx"], "omega_step_deg": om["step"]})
+        "omega_last_frame_idx": om["last_idx"], "omega_step_deg": om["step"],
+        "omega_mode": om.get("mode", "nominal"), "omega_offset_deg": 0.0,
+        "tx": tx_used, "wedge_deg": wedge})
     pdir = (out_root / solve_pipeline.panel_dir_name(pid) / "data") if out_root else None
     cfg = {
         "geometry": geometry_run, "corrections": {},
@@ -523,7 +652,8 @@ def _build_panel(p: dict, spec: dict, mask_cfg: dict, live_cfg: dict, blobs_cfg:
     cfg["_load"] = (p["data_path"], p["dataset"], lo, hi)
     info = {"spec": p, "shape": shape, "lo": lo, "hi": hi, "om": om,
             "geometry_rec": geometry_rec, "calib_record": calib_record, "tx": tx,
-            "geometry": geometry, "loader": loader_rec}
+            "geometry": geometry, "loader": loader_rec, "wedge_deg": wedge, "tx_used": tx_used,
+            "side": omega_map.panel_side(geometry), "t_first": t_first, "t_last": t_last}
     return pid, cfg, info
 
 
@@ -659,6 +789,29 @@ def _run(spec: dict, result: dict, project) -> None:
 
     fields = _stage_fields(spec, blobs_cfg, mask_cfg, index_cfg, mf_state, str(out_root) if out_root else None)
 
+    # ── groups of panels (acquisition runs / sides) and known omega offsets ──
+    groups, group_source = resolve_groups(spec, panel_info)
+    known = (spec.get("instrument") or {}).get("omega_offsets") or {}
+    for pid, cfg in panel_cfgs:
+        off = (known.get("panels") or {}).get(str(pid), (known.get("panels") or {}).get(pid))
+        if off is None:
+            off = (known.get("groups") or {}).get(groups[pid], 0.0)
+        off = float(off or 0.0)
+        panel_info[pid]["known_offset_deg"] = off
+        if off:
+            g = cfg["geometry"]
+            if g.get("omega_deg_per_frame") is not None:
+                g["omega_deg_per_frame"] = np.asarray(g["omega_deg_per_frame"], float) + off
+            g["omega_ref_deg"] = float(g["omega_ref_deg"]) + off
+            rec = panel_info[pid]["geometry_rec"]
+            rec["omega_ref_deg"] = float(rec["omega_ref_deg"]) + off
+            rec["omega_offset_deg"] = float(rec.get("omega_offset_deg", 0.0)) + off
+    result["groups"] = {str(pid): {"group": groups[pid], "side": panel_info[pid]["side"],
+                                   "t_first": panel_info[pid]["t_first"],
+                                   "known_offset_deg": panel_info[pid]["known_offset_deg"]}
+                        for pid in panel_info}
+    result["group_source"] = group_source
+
     # Build the project under a private temp name beside the target, rename at the end.
     tmp_dir = tempfile.mkdtemp(prefix=f".{ppath.stem}.", suffix=".partial", dir=str(ppath.parent))
     tmp_path = os.path.join(tmp_dir, ppath.name)
@@ -747,10 +900,11 @@ def _run(spec: dict, result: dict, project) -> None:
             # not read by the GUI; provenance of the headless run
             "headless": {"frame_ranges": {str(pid): [i["lo"], i["hi"]] for pid, i in panel_info.items()}},
         }
-        project.write_solve_cell_ingest(tmp_path, meta=ingest_meta, spots_df=spots, panels=panel_arrays)
-        recorded = True      # a usable record exists: publish it even if a later stage fails
-
+        ingest_meta["headless"]["groups"] = {"source": group_source,
+                                             "groups": {str(k): v for k, v in groups.items()}}
         if len(spots) == 0:
+            project.write_solve_cell_ingest(tmp_path, meta=ingest_meta, spots_df=spots, panels=panel_arrays)
+            recorded = True
             result["error"] = "ingest found no spots"
             result["status"] = "no_solution"
             return
@@ -774,6 +928,33 @@ def _run(spec: dict, result: dict, project) -> None:
             n_prot = int(dsum.get("n_protected", 0) or 0)
             if n_prot:
                 dtext += f" ({n_prot} kept: they index on a solved domain)"
+        # ── stage 2b: omega offsets between groups of panels (+ gated per-panel screen) ──
+        align_cfg = dict(spec.get("align") or {})
+        align_rec = {"enabled": False}
+        if pooled and align_cfg.get("enabled", True) and len(candidate):
+            t0 = time.time()
+            try:
+                align_rec = _align_panels(candidate, groups, panel_info, index_cfg, sigma_g, fields,
+                                          align_cfg)
+            except Exception as exc:          # alignment is an extra; never lose the run over it
+                align_rec = {"enabled": True, "error": f"{type(exc).__name__}: {exc}"}
+            if align_rec.get("error"):
+                result["warnings"].append(f"omega alignment: {align_rec['error']}")
+            offs = {int(k): float(v) for k, v in (align_rec.get("panel_offsets") or {}).items()}
+            if any(abs(v) > 0 for v in offs.values()):
+                wedge_of = {pid: panel_info[pid]["wedge_deg"] for pid in panel_info}
+                for df in (spots, candidate, flagged):
+                    _shift_spot_omega(df, offs, wedge_of)
+                for pid, v in offs.items():
+                    rec = panel_info[pid]["geometry_rec"]
+                    rec["omega_ref_deg"] = float(rec["omega_ref_deg"]) + v
+                    rec["omega_offset_deg"] = float(rec.get("omega_offset_deg", 0.0)) + v
+                    panels_meta[str(pid)]["state"]["fields"]["ome_start"] = rec["omega_ref_deg"]
+            timings["align"] = round(time.time() - t0, 3)
+        result["alignment"] = align_rec
+        ingest_meta["headless"]["alignment"] = _json_safe(align_rec)
+        project.write_solve_cell_ingest(tmp_path, meta=ingest_meta, spots_df=spots, panels=panel_arrays)
+        recorded = True      # a usable record exists: publish it even if a later stage fails
         project.write_solve_cell_diamond(
             tmp_path, meta={"summary": dsum, "fields": fields, "status_text": dtext}, flagged_df=flagged)
         result["n_candidates"] = int(len(candidate))
@@ -782,88 +963,66 @@ def _run(spec: dict, result: dict, project) -> None:
             result["error"] = "material filter left no candidate spots"
             return
 
-        # ── stage 3/4: index + refine ────────────────────────────────────
+        # ── stage 3/4: index + refine (repeated on the leftover pool: up to index.max_domains) ──
         t0 = time.time()
         g_all = candidate[["qsample_x", "qsample_y", "qsample_z"]].to_numpy()
         has_panel_col = "panel_id" in candidate.columns
+        max_domains = max(int(index_cfg.get("max_domains", 1)), 1)
+        found, first_error = _index_domains(candidate, index_cfg, sigma_g, fields, pooled_dir, max_domains)
+        timings["index"] = round(time.time() - t0, 3)
         domains_meta, domain_arrays = [], []
         ab_meta = ab_arrays = None
         sigma_used = None
         ab_status = "—"
-        r = None
-        if index_cfg["method"] == "ab_initio":
-            acfg = {"candidate_df": candidate, "sigma_g": sigma_g,
-                    "min_reflections": int(index_cfg.get("min_reflections", solve_pipeline.MIN_REFLECTIONS_DEFAULT)),
-                    "pooled_dir": pooled_dir}
-            if index_cfg.get("tol") is not None:
-                acfg["tol"] = float(index_cfg["tol"])
-            else:
-                acfg["tol"] = fields["tol_override"]     # the tab always passes its tol field
-            ab = solve_pipeline.run_stage("ab_initio", acfg)
-            raw, abres = ab["ab_initio_raw"], ab["ab_initio_result"]
-            sigma_used = ab["sigma_g"]
-            ab_status = (f"success={abres['success']}  indexed {abres['n_indexed']}/"
-                         f"{abres['n_reflections']} ({abres['indexed_fraction'] * 100:.1f}%)")
-            ab_meta = {"success": bool(raw.success), "cell": raw.cell, "cell_sigma": raw.cell_sigma,
-                       "indexed_fraction": float(raw.indexed_fraction),
-                       "n_indexed": int(raw.n_indexed), "n_reflections": int(raw.n_reflections),
-                       "notes": list(raw.notes), "diagnostics": dict(raw.diagnostics or {})}
-            ab_arrays = {n: getattr(raw, n, None) for n in ("hkl", "indexed_mask", "UB", "UBI")}
-            result["indexed_fraction"] = float(raw.indexed_fraction)
-            if raw.success:
-                rr = solve_pipeline.run_stage("refine", {
-                    "ab_initio_raw": raw, "g_2pi": ab["g_2pi"], "sigma_g": sigma_used,
-                    "pooled_dir": pooled_dir})
-                r = rr["refine_result"]
-                mask = raw.indexed_mask
-                method = "free (ab-initio)"
-            else:
-                result["error"] = "ab-initio indexing did not succeed: " + "; ".join(raw.notes)
-        else:
-            ks = index_cfg["known_cell"]
-            kcfg = {"g_2pi": g_all, "known_cell": tuple(float(v) for v in ks["cell"]),
-                    "space_group": int(ks.get("space_group", 1)),
-                    "tol": float(ks.get("tol", solve_pipeline.RANDOM_SEARCH_TOL_DEFAULT)),
-                    "n_search": int(ks.get("n_search", solve_pipeline.RANDOM_SEARCH_N_DEFAULT)),
-                    "min_accept": int(ks.get("min_accept", solve_pipeline.RANDOM_SEARCH_MIN_ACCEPT_DEFAULT)),
-                    "sigma_g": sigma_g, "pooled_dir": pooled_dir}
-            if ks.get("rng_seed") is not None:
-                kcfg["rng_seed"] = int(ks["rng_seed"])
-            res = solve_pipeline.run_stage("index_known_cell", kcfg)
-            if res.get("success"):
-                r = res
-                mask = res["indexed_mask"]
-                method = "known structure (manual)"
-                result["indexed_fraction"] = float(res["indexed_fraction"])
-                ab_status = (f"success=True  indexed {int(mask.sum())}/{len(candidate)}, "
-                             f"a={res['cell'][0]:.4g} Å, rms_drlv={res['rms_drlv']:.4g}")
-            else:
-                result["error"] = "known-cell index found no match: " + "; ".join(res.get("notes", []))
-        timings["index"] = round(time.time() - t0, 3)
-
-        if r is not None:
+        if found:
+            ab_meta, ab_arrays = found[0].get("ab_meta"), found[0].get("ab_arrays")
+            sigma_used, ab_status = found[0].get("sigma_used"), found[0]["ab_status"]
+        elif first_error is not None:
+            ab_meta, ab_arrays = first_error.get("ab_meta"), first_error.get("ab_arrays")
+            sigma_used, ab_status = first_error.get("sigma_used"), first_error.get("ab_status", "—")
+            result["error"] = first_error.get("error")
+            if ab_meta is not None:
+                result["indexed_fraction"] = ab_meta["indexed_fraction"]
+        claimed_any = np.zeros(len(candidate), bool)
+        dom_summ = []
+        for k, e in enumerate(found):
+            r, mask = e["r"], e["mask_full"]
+            claimed_any |= mask
             claimed = candidate.index[mask]
             domains_meta.append({
-                "label": "Domain 1", "method": method,
-                "result": {k: v for k, v in r.items() if k != "indexed_mask"}})
+                "label": f"Domain {k + 1}", "method": e["method"],
+                "result": {kk: v for kk, v in r.items() if kk != "indexed_mask"}})
             arrays = {"claimed_index": np.asarray(claimed),
                       "xyz": np.column_stack([g_all[mask, 0], g_all[mask, 1], g_all[mask, 2]])}
             if has_panel_col:
                 arrays["panel_ids"] = candidate.loc[claimed, "panel_id"].to_numpy()
             domain_arrays.append(arrays)
+            per_panel_n = ({str(int(pp)): int(n) for pp, n in zip(*np.unique(
+                candidate.loc[claimed, "panel_id"].to_numpy(), return_counts=True))}
+                if has_panel_col else {})
+            dom_summ.append({"label": f"Domain {k + 1}", "n_indexed": int(mask.sum()),
+                             "cell": [float(v) for v in r["cell"]],
+                             "rms_drlv": float(r["rms_drlv"]), "UB": np.asarray(r["UB"], float).tolist(),
+                             "per_panel": per_panel_n})
+        result["domains"] = dom_summ
+        if found:
+            result["indexed_fraction"] = float(claimed_any.mean()) if len(candidate) else 0.0
 
         # Same writes as SolveCellTab._write_sc_index (a negative known-cell result writes nothing).
         if ab_meta is not None or domains_meta:
             index_meta = {
                 "fields": fields, "ab_initio": ab_meta, "domains": domains_meta,
                 "sigma_g_used": sigma_used, "round1_domain_index": 0 if domains_meta else None,
-                "ab_status_text": ab_status, "leftover_run_status_text": "—",
+                "ab_status_text": ab_status,
+                "leftover_run_status_text": (f"{len(domains_meta) - 1} further domain(s) from the leftover pool"
+                                             if len(domains_meta) > 1 else "—"),
             }
             project.write_solve_cell_index(tmp_path, meta=index_meta, ab_initio=ab_arrays,
                                            domains=domain_arrays)
-        if r is None:
+        if not found:
             result["status"] = "no_solution"
             return
+        r = found[0]["r"]
         result.update({
             "status": "ok", "cell": [float(v) for v in r["cell"]],
             "cell_sigma": [float(v) for v in r["cell_sigma"]],
@@ -878,6 +1037,226 @@ def _run(spec: dict, result: dict, project) -> None:
             os.replace(tmp_path, str(ppath))     # atomic: readers never see a half-written file
             result["project_path"] = str(ppath)
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _index_once(cand_df, index_cfg: dict, sigma_g: float, fields: dict, pooled_dir,
+                round_k: int = 0) -> dict:
+    """One indexing round on ``cand_df`` (ab-initio + refine, or known cell). Returns ``r`` (the
+    domain result dict, or None), ``mask`` (claimed rows of ``cand_df``), ``method``, ``error`` and,
+    for ab-initio, ``ab_meta``/``ab_arrays``/``sigma_used``/``ab_status``."""
+    g = cand_df[["qsample_x", "qsample_y", "qsample_z"]].to_numpy()
+    out = {"r": None, "mask": np.zeros(len(cand_df), bool), "method": None, "error": None,
+           "ab_status": "—"}
+    if index_cfg["method"] == "ab_initio":
+        acfg = {"candidate_df": cand_df, "sigma_g": sigma_g,
+                "min_reflections": int(index_cfg.get("min_reflections", solve_pipeline.MIN_REFLECTIONS_DEFAULT)),
+                "pooled_dir": pooled_dir if round_k == 0 else None}
+        acfg["tol"] = float(index_cfg["tol"]) if index_cfg.get("tol") is not None else fields["tol_override"]
+        ab = solve_pipeline.run_stage("ab_initio", acfg)
+        raw, abres = ab["ab_initio_raw"], ab["ab_initio_result"]
+        out["sigma_used"] = ab["sigma_g"]
+        out["ab_status"] = (f"success={abres['success']}  indexed {abres['n_indexed']}/"
+                            f"{abres['n_reflections']} ({abres['indexed_fraction'] * 100:.1f}%)")
+        out["ab_meta"] = {"success": bool(raw.success), "cell": raw.cell, "cell_sigma": raw.cell_sigma,
+                          "indexed_fraction": float(raw.indexed_fraction),
+                          "n_indexed": int(raw.n_indexed), "n_reflections": int(raw.n_reflections),
+                          "notes": list(raw.notes), "diagnostics": dict(raw.diagnostics or {})}
+        out["ab_arrays"] = {n: getattr(raw, n, None) for n in ("hkl", "indexed_mask", "UB", "UBI")}
+        if raw.success:
+            rr = solve_pipeline.run_stage("refine", {
+                "ab_initio_raw": raw, "g_2pi": ab["g_2pi"], "sigma_g": out["sigma_used"],
+                "pooled_dir": pooled_dir if round_k == 0 else None})
+            out.update({"r": rr["refine_result"], "mask": np.asarray(raw.indexed_mask, bool),
+                        "method": "free (ab-initio)"})
+        else:
+            out["error"] = "ab-initio indexing did not succeed: " + "; ".join(raw.notes)
+        return out
+    ks = index_cfg["known_cell"]
+    kcfg = {"g_2pi": g, "known_cell": tuple(float(v) for v in ks["cell"]),
+            "space_group": int(ks.get("space_group", 1)),
+            "tol": float(ks.get("tol", solve_pipeline.RANDOM_SEARCH_TOL_DEFAULT)),
+            "n_search": int(ks.get("n_search", solve_pipeline.RANDOM_SEARCH_N_DEFAULT)),
+            "min_accept": int(ks.get("min_accept", solve_pipeline.RANDOM_SEARCH_MIN_ACCEPT_DEFAULT)),
+            "sigma_g": sigma_g, "pooled_dir": pooled_dir if round_k == 0 else None}
+    if ks.get("rng_seed") is not None:
+        kcfg["rng_seed"] = int(ks["rng_seed"]) + round_k
+    elif round_k:
+        kcfg["rng_seed"] = solve_pipeline.RNG_SEED_DEFAULT + round_k
+    res = solve_pipeline.run_stage("index_known_cell", kcfg)
+    if res.get("success"):
+        out.update({"r": res, "mask": np.asarray(res["indexed_mask"], bool),
+                    "method": "known structure (manual)",
+                    "ab_status": (f"success=True  indexed {int(res['indexed_mask'].sum())}/{len(cand_df)}, "
+                                  f"a={res['cell'][0]:.4g} Å, rms_drlv={res['rms_drlv']:.4g}")})
+    else:
+        out["error"] = "known-cell index found no match: " + "; ".join(res.get("notes", []))
+    return out
+
+
+def _index_domains(cand_df, index_cfg: dict, sigma_g: float, fields: dict, pooled_dir,
+                   max_domains: int) -> tuple:
+    """Index up to ``max_domains`` domains, each on the spots no earlier domain claimed.
+    Returns (list of :func:`_index_once` dicts with ``mask_full`` over ``cand_df``, the failed first
+    round's dict or None)."""
+    avail = np.ones(len(cand_df), bool)
+    found = []
+    floor = int(index_cfg.get("min_reflections", solve_pipeline.MIN_REFLECTIONS_DEFAULT))
+    g_all = cand_df[["qsample_x", "qsample_y", "qsample_z"]].to_numpy(float)
+    # Several domains: the seed claim (fractional hkl within tol, 0.15 by default) is far too loose
+    # for a small cell -- a grain 4 deg away is swallowed -- so each domain is re-claimed with its
+    # refined UB under an angular gate, and a known-cell domain whose refined cell drifts from the
+    # known one is rejected (it is fitting spots of several grains). Single-domain runs keep the
+    # plain seed claim unless claim_ang_tol_deg is given.
+    ang = index_cfg.get("claim_ang_tol_deg", 0.3 if max_domains > 1 else None)
+    cell_tol = index_cfg.get("cell_tol_frac", 0.01 if max_domains > 1 else None)
+    known = ((index_cfg.get("known_cell") or {}).get("cell") if index_cfg["method"] == "known_cell" else None)
+    for k in range(max_domains):
+        if k and avail.sum() < floor:
+            break
+        e = _index_once(cand_df[avail], index_cfg, sigma_g, fields, pooled_dir, round_k=k)
+        if e["r"] is None:
+            return found, (e if not found else None)
+        full = np.zeros(len(cand_df), bool)
+        full[np.flatnonzero(avail)[e["mask"]]] = True
+        if ang is not None:
+            full, r2 = _reclaim(e["r"], g_all, avail, float(ang), sigma_g,
+                                float((index_cfg.get("known_cell") or {}).get("tol", 0.15)
+                                      if index_cfg["method"] == "known_cell" else index_cfg.get("tol") or 0.15))
+            if r2 is not None:
+                e["r"] = r2
+        if full.sum() < floor:
+            print(f"[solve-cell] headless: domain {k + 1} keeps only {int(full.sum())} spots after "
+                  f"re-claiming -- stopping")
+            break
+        if known is not None and cell_tol is not None:
+            dev = max(abs(e["r"]["cell"][i] / float(known[i]) - 1.0) for i in range(3))
+            if dev > float(cell_tol):
+                print(f"[solve-cell] headless: domain {k + 1} rejected: refined cell deviates "
+                      f"{dev * 100:.2f}% from the known cell (> {float(cell_tol) * 100:.1f}%) -- stopping")
+                break
+        e["mask_full"] = full
+        found.append(e)
+        avail &= ~full
+        print(f"[solve-cell] headless: domain {k + 1} claimed {int(full.sum())} spots, "
+              f"{int(avail.sum())} left")
+    return found, None
+
+
+def _reclaim(r: dict, g_all, avail, ang_tol_deg: float, sigma_g: float, frac_tol: float,
+             n_iter: int = 4) -> tuple:
+    """Spots of ``avail`` on the domain's refined lattice within ``frac_tol`` (fractional hkl) AND
+    ``ang_tol_deg`` (|g - UB h| / |g|); refit (cell + orientation) and repeat until stable."""
+    from .panel_align import _match_multi
+    UB = np.asarray(r["UB"], float)
+    g1 = g_all / (2.0 * np.pi)
+    prev, res = None, None
+    for _ in range(n_iter):
+        ok, _k, hkl, _r = _match_multi([UB], g1, frac_tol, ang_tol_deg)
+        ok &= avail
+        if ok.sum() < 4:
+            return ok, res
+        if prev is not None and np.array_equal(ok, prev):
+            break
+        res = solve_pipeline.refit_domain(hkl[ok].astype(int), g_all[ok], sigma_g)
+        UB = np.asarray(res["UB"], float)
+        prev = ok
+    return ok, res
+
+
+def _shift_spot_omega(df, offsets: dict, wedge_of: dict) -> None:
+    """Add each panel's omega offset to a spot table in place and recompute its sample-frame q."""
+    from .geometry_adapter import qlab_to_sample
+    need = {"panel_id", "omega_deg", "qlab_x", "qlab_y", "qlab_z", "qsample_x", "qsample_y", "qsample_z"}
+    if df is None or not len(df) or not need <= set(df.columns):
+        return
+    for pid, off in offsets.items():
+        if not off:
+            continue
+        m = (df["panel_id"] == pid).to_numpy()
+        if not m.any():
+            continue
+        om = df.loc[m, "omega_deg"].to_numpy(float) + off
+        qs = qlab_to_sample(df.loc[m, ["qlab_x", "qlab_y", "qlab_z"]].to_numpy(float), om,
+                            float(wedge_of.get(pid, 0.0)))
+        df.loc[m, "omega_deg"] = om
+        df.loc[m, "qsample_x"], df.loc[m, "qsample_y"], df.loc[m, "qsample_z"] = qs[:, 0], qs[:, 1], qs[:, 2]
+
+
+def _json_safe(obj):
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, (np.floating, np.integer, np.bool_)):
+        return obj.item()
+    if isinstance(obj, float) and not np.isfinite(obj):
+        return None
+    return obj
+
+
+def _align_panels(candidate, groups: dict, panel_info: dict, index_cfg: dict, sigma_g: float,
+                  fields: dict, acfg: dict) -> dict:
+    """Omega offsets between groups of panels, then the gated per-panel screen (``panel_align``).
+
+    The crystal orientations come from indexing the REFERENCE group alone (the group with the most
+    candidate spots), up to ``align.n_domains`` domains, so spots of a mis-registered group never
+    shape the UBs. ``align`` keys (all optional): ``tol`` (0.15, fractional hkl), ``ang_tol_deg``
+    (0.25), ``max_shift_deg`` (2.0), ``grid_step_deg`` (0.02), ``n_domains`` (3),
+    ``panel_test`` {``enabled`` (true), ``max_shift_deg`` (0.5), ``grid_step_deg`` (0.01),
+    ``min_spots`` (10), ``n_sigma`` (3), ``min_abs_deg`` (null = half that panel's omega step)}.
+    Returns a JSON-safe record; ``panel_offsets`` are the offsets to apply (group offset + accepted
+    panel offsets)."""
+    from . import panel_align as PA
+    pid = candidate["panel_id"].to_numpy().astype(int)
+    gname = np.array([str(groups[int(p)]) for p in pid])
+    names = sorted(set(gname))
+    counts = {g: int((gname == g).sum()) for g in names}
+    ref = max(names, key=lambda g: counts[g])
+    wedges = sorted({round(float(panel_info[p]["wedge_deg"]), 6) for p in panel_info})
+    wedge = float(np.mean(wedges)) if wedges else 0.0
+    rec = {"enabled": True, "groups": {str(k): v for k, v in groups.items()}, "spots_per_group": counts,
+           "reference_group": ref, "wedge_deg": wedge}
+    if len(wedges) > 1:
+        rec["warning"] = f"panels carry different Wedge values {wedges}; alignment used their mean"
+    sub = candidate[gname == ref]
+    n_dom = max(int(acfg.get("n_domains", 3)), 1)
+    found, err = _index_domains(sub, index_cfg, sigma_g, fields, None, n_dom)
+    if not found:
+        rec["error"] = "no domain indexed on the reference group" + (f" ({err['error']})" if err else "")
+        return rec
+    UBs = [np.asarray(e["r"]["UB"], float) for e in found]
+    rec["reference_domains"] = [{"n_indexed": int(e["mask_full"].sum()),
+                                 "cell": [float(v) for v in e["r"]["cell"]]} for e in found]
+    pt = dict(acfg.get("panel_test") or {})
+    min_abs = pt.get("min_abs_deg")
+    if min_abs is None:
+        min_abs = {p: abs(float(panel_info[p]["om"]["step"])) / 2.0 for p in panel_info}
+    gkw = {"tol": float(acfg.get("tol", 0.15)), "ang_tol_deg": float(acfg.get("ang_tol_deg", 0.25)),
+           "max_shift_deg": float(acfg.get("max_shift_deg", 2.0)),
+           "grid_step_deg": float(acfg.get("grid_step_deg", 0.02))}
+    pkw = {"tol": gkw["tol"], "ang_tol_deg": gkw["ang_tol_deg"],
+           "max_shift_deg": float(pt.get("max_shift_deg", 0.5)),
+           "grid_step_deg": float(pt.get("grid_step_deg", 0.01)),
+           "min_spots": int(pt.get("min_spots", 10)), "n_sigma": float(pt.get("n_sigma", 3.0)),
+           "min_abs_deg": min_abs}
+    qlab = candidate[["qlab_x", "qlab_y", "qlab_z"]].to_numpy(float)
+    om = candidate["omega_deg"].to_numpy(float)
+    res = PA.align_omega_offsets(qlab, om, pid, {int(k): v for k, v in groups.items()}, UBs,
+                                 wedge_deg=wedge, ref_group=ref, group_kw=gkw, panel_kw=pkw,
+                                 screen_panels=bool(pt.get("enabled", True)))
+    g = res["group"]
+    rec.update({"group_offsets": g["offsets"],
+                "group_sigma": {k: (None if not np.isfinite(v) else v) for k, v in g["sigma"].items()},
+                "group_rows": g["groups"], "n_matched_before": g["n_matched_before"],
+                "n_matched_after": g["n_matched_after"],
+                "panel_screen": None if res["panel"] is None else
+                {"panels": res["panel"]["panels"], "accepted": res["panel"]["accepted"],
+                 "gauge_deg": res["panel"]["gauge_deg"]},
+                "excluded_from_group_fit": res["excluded_from_group_fit"],
+                "panel_offsets": {int(k): float(v) for k, v in res["panel_offsets"].items()}})
+    return _json_safe(rec)
 
 
 def _attach_frames(cfg: dict) -> None:
