@@ -324,6 +324,25 @@ def _stage_align_panels(cfg: dict) -> dict:
     return res
 
 
+def _stage_structure_recover(cfg: dict) -> dict:
+    """Stage 6 (``structure.run_recover``). ``cfg``: ``inputs`` (StructureInputs), optional ``config``
+    (RecoverConfig)."""
+    from . import structure
+    return structure.run_recover(cfg["inputs"], cfg.get("config"), log=print)
+
+
+def _stage_structure_integrate(cfg: dict) -> dict:
+    """Stage 7 (``structure.run_integrate``). ``cfg``: ``inputs``, optional ``recover_result``, ``config``."""
+    from . import structure
+    return structure.run_integrate(cfg["inputs"], cfg.get("recover_result"), cfg.get("config"), log=print)
+
+
+def _stage_structure_refine(cfg: dict) -> dict:
+    """Stage 8 (``structure.run_refine``). ``cfg``: ``crystal``, ``tables`` ({domain: merged}), optional ``config``."""
+    from . import structure
+    return structure.run_refine(cfg["crystal"], cfg["tables"], cfg.get("config"), log=print)
+
+
 def run_stage(stage: str, cfg: dict, on_step=None) -> dict:
     """Dispatch to one pipeline stage -- the sole entry point a worker thread
     calls (handoff §4.3's ``SolveCellWorker`` template). ``on_step`` is only
@@ -342,6 +361,9 @@ def run_stage(stage: str, cfg: dict, on_step=None) -> dict:
         "tune_ingest": _stage_tune_ingest,
         "screen_phases": _stage_screen_phases,
         "align_panels": _stage_align_panels,
+        "structure_recover": _stage_structure_recover,
+        "structure_integrate": _stage_structure_integrate,
+        "structure_refine": _stage_structure_refine,
     }
     if stage not in stages:
         raise ValueError(f"unknown solve-cell stage {stage!r}")

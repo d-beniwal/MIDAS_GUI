@@ -79,12 +79,24 @@ def domain_rows(candidate_df: pd.DataFrame, claimed_index, hkl) -> list:
     return rows
 
 
-def other_spot_rows(cand: pd.DataFrame, claims: list, labels: list, idx: int) -> list:
+FLAGGED_OWNER_PREFIX = "flagged: "
+
+
+def other_spot_rows(cand: pd.DataFrame, claims: list, labels: list, idx: int,
+                    flagged: Optional[pd.DataFrame] = None) -> list:
     """Candidate spots NOT assigned to domain ``idx``, each tagged with its owner (another domain's
-    label, or ``"unassigned"``). ``claims[j]`` is domain j's claimed candidate index."""
+    label, or ``"unassigned"``). ``claims[j]`` is domain j's claimed candidate index. ``flagged``
+    (the material filter's table) adds the spots it removed, owner ``"flagged: material filter"``, so a
+    real reflection the filter took out shows up at its predicted crossing instead of "nothing there"."""
     cols = ["spot_id", "panel_id", "row", "col", "omega_deg"]
     if cand is None or any(c not in cand.columns for c in cols):
         return []
+    extra = []
+    if flagged is not None and "is_diamond" in flagged.columns and all(c in flagged.columns for c in cols):
+        fl = flagged[flagged["is_diamond"].astype(bool)]
+        for r in fl[cols].to_dict("records"):
+            r["owner"] = FLAGGED_OWNER_PREFIX + "material filter"
+            extra.append(r)
     owner = {}
     for j, cl in enumerate(claims):
         if j != idx:
@@ -95,7 +107,7 @@ def other_spot_rows(cand: pd.DataFrame, claims: list, labels: list, idx: int) ->
     recs = sub[cols].to_dict("records")
     for i, r in zip(sub.index, recs):
         r["owner"] = owner.get(i, "unassigned")
-    return recs
+    return recs + extra
 
 
 def context_fingerprint(others: Optional[list]) -> str:
@@ -176,7 +188,11 @@ def build_domain_predictions(label: str, UB, rows: list, snaps: dict, *,
         near = pd.Series([], dtype=bool)
     st = {"n_predictions": int(len(pdf)),
           "n_visible_with_unassigned_spot_nearby": int((near & (pdf.nearby_owner == "unassigned")).sum()) if len(pdf) else 0,
-          "n_visible_with_other_domain_spot_nearby": int((near & (pdf.nearby_owner != "unassigned")).sum()) if len(pdf) else 0,
+          "n_visible_with_other_domain_spot_nearby": int((near & (pdf.nearby_owner != "unassigned")
+                                                          & ~pdf.nearby_owner.astype(str).str.startswith(FLAGGED_OWNER_PREFIX)).sum())
+          if len(pdf) else 0,
+          "n_visible_with_flagged_spot_nearby": int((near & pdf.nearby_owner.astype(str).str.startswith(FLAGGED_OWNER_PREFIX)).sum())
+          if len(pdf) else 0,
           "n_visible": int((pdf.visibility == "visible").sum()) if len(pdf) else 0,
           "n_observed_matched": int(len(res)), "n_assigned": int(len(rows))}
     if len(res):
@@ -212,7 +228,7 @@ def build_all_from_record(record: dict) -> dict:
         claims = [a["claimed_index"] for a in idx["domains"]]
         labels = [m["label"] for m in idx["meta"].get("domains") or []]
         out[f"domain_{n:02d}_predictions"] = build_domain_predictions(
-            dm["label"], res["UB"], rows, snaps, others=other_spot_rows(cand, claims, labels, n - 1))
+            dm["label"], res["UB"], rows, snaps, others=other_spot_rows(cand, claims, labels, n - 1, flagged=fl))
     return out
 
 

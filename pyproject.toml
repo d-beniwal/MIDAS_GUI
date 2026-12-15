@@ -212,6 +212,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Solve Cell steps 6-8 (recover missed spots, integrate & merge, refine the
+# structure; midas_gui/solve_cell/structure.py). Optional: midas-sx is alpha
+# (0.0.1) and the rest of midas_gui imports it only on demand
+# (solve_cell/sx_bridge.MIDAS_SX_AVAILABLE). Its own requires-dist (midas-defect,
+# midas-hkls, numpy, pandas, scipy, torch) is already pinned above.
+structure = [
+    "midas-sx==0.0.1",
+]
 dev = [
     "pytest==9.2.0",
     # Runs the known pyqtgraph-teardown-crash-prone test files (see

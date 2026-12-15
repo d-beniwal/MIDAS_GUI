@@ -1333,8 +1333,9 @@ def write_solve_cell_diamond(project_path, *, meta: dict, flagged_df) -> str:
     with h5py.File(str(project_path), "a") as f:
         root = _solve_cell_root_for_update(f, "diamond")
         _stage_and_swap(root, "diamond", _build)
-        if "index" in root:
-            del root["index"]
+        for later in ("index", "structure"):
+            if later in root:
+                del root[later]
         _touch_solve_cell_root(root, "diamond")
     return SOLVE_CELL_REF
 
@@ -1355,6 +1356,8 @@ def write_solve_cell_index(project_path, *, meta: dict, ab_initio: Optional[dict
     with h5py.File(str(project_path), "a") as f:
         root = _solve_cell_root_for_update(f, "index")
         _stage_and_swap(root, "index", _build)
+        if "structure" in root:          # recover/integrate/refine were computed from the old domains
+            del root["structure"]
         _touch_solve_cell_root(root, "index")
     return SOLVE_CELL_REF
 
@@ -1388,6 +1391,64 @@ def write_solve_cell_viz(project_path, product: str, *, meta: dict,
         viz = root.require_group("viz")
         _stage_and_swap(viz, product, _build)
     return f"{SOLVE_CELL_REF}/viz/{product}"
+
+
+# ── Solve Cell structure stages (recover / integrate / refine) ───────────────
+# ``/analysis/solve_cell/structure/<step>/`` -- the three stages that follow a
+# solved lattice (``solve_cell/structure.py``): JSON ``metadata`` + ``tables/``
+# + ``arrays/`` per step. They are computed from the index section, so a new
+# index (or diamond filter, or ingest) drops them; a step drops the steps
+# after it (integrate is built on recover, refine on integrate).
+
+SOLVE_CELL_STRUCTURE_STEPS = ("recover", "integrate", "refine")
+
+
+def write_solve_cell_structure(project_path, step: str, *, meta: dict,
+                                tables: Optional[dict] = None,
+                                arrays: Optional[dict] = None) -> str:
+    """Replace one structure step under the Solve Cell record (and drop the later steps)."""
+    if step not in SOLVE_CELL_STRUCTURE_STEPS:
+        raise ValueError(f"unknown structure step {step!r}")
+
+    def _build(g):
+        _write_json(g, "metadata", _jsonable({"timestamp_utc": _now_iso(), **dict(meta or {})}))
+        for name, df in (tables or {}).items():
+            if df is not None:
+                _write_dataframe(g.require_group("tables"), name, df)
+        if arrays:
+            _write_arrays(g.require_group("arrays"), arrays)
+
+    with h5py.File(str(project_path), "a") as f:
+        root = _solve_cell_root_for_update(f, "structure")
+        if "index" not in root:
+            raise ValueError("cannot record a Solve Cell structure step: the project has no index section")
+        st = root.require_group("structure")
+        for later in SOLVE_CELL_STRUCTURE_STEPS[SOLVE_CELL_STRUCTURE_STEPS.index(step) + 1:]:
+            if later in st:
+                del st[later]
+        _stage_and_swap(st, step, _build)
+    return f"{SOLVE_CELL_REF}/structure/{step}"
+
+
+def read_solve_cell_structure(project_path) -> dict:
+    """``{step: {"meta", "tables": {name: DataFrame}, "arrays": {name: ndarray}}}`` (empty if none)."""
+    out = {}
+    with h5py.File(str(project_path), "r") as f:
+        st = f.get(f"{_SOLVE_CELL_GROUP}/structure")
+        if st is None:
+            return out
+        for name in SOLVE_CELL_STRUCTURE_STEPS:
+            g = st.get(name)
+            if not isinstance(g, h5py.Group) or "metadata" not in g:
+                continue
+            tabs, arrs = g.get("tables"), g.get("arrays")
+            out[name] = {
+                "meta": _read_json(g, "metadata"),
+                "tables": ({k: _decode_bytes_columns(_read_dataframe(tabs, k)) for k in tabs.keys()}
+                           if tabs is not None else {}),
+                "arrays": (_read_arrays(arrs) if arrs is not None else {}),
+            }
+    return out
 
 
 def _decode_bytes_columns(df):
@@ -1424,7 +1485,7 @@ def clear_solve_cell_section(project_path, stage: str) -> None:
     after the tab invalidated it in memory. A missing record/section is fine."""
     if stage not in ("diamond", "index"):
         raise ValueError(f"only 'diamond'/'index' sections can be cleared, not {stage!r}")
-    drop = ("diamond", "index") if stage == "diamond" else ("index",)
+    drop = ("diamond", "index", "structure") if stage == "diamond" else ("index", "structure")
     with h5py.File(str(project_path), "a") as f:
         root = f.get(_SOLVE_CELL_GROUP)
         if root is None:
@@ -1513,6 +1574,7 @@ def read_solve_cell(project_path) -> Optional[dict]:
                             if doms is not None else []),
             }
     rec["viz"] = read_solve_cell_viz(project_path) or None
+    rec["structure"] = read_solve_cell_structure(project_path) or None
     return rec
 
 

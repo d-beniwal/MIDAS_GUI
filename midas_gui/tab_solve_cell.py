@@ -60,6 +60,7 @@ from midas_gui.solve_cell_material_panel import MaterialFilterPanel
 from midas_gui.solve_cell import material_filter
 from midas_gui.solve_cell_compare import DomainCompareView
 from midas_gui.solve_cell_cell_view import UnitCellView
+from midas_gui.solve_cell_structure_view import StructureStages, StructureView
 from midas_gui.solve_cell import domain_compare
 from midas_gui.solve_cell import reciprocal_volume
 from midas_gui import project
@@ -84,6 +85,25 @@ def _left(w: QtWidgets.QWidget) -> QtWidgets.QHBoxLayout:
     h.setContentsMargins(0, 0, 0, 0)
     h.addWidget(w); h.addStretch(1)
     return h
+
+
+def _calibration_differs(geom: Optional[dict], crec: Optional[dict], as_run: Optional[dict]) -> bool:
+    """True when a panel's loaded geometry is not the calibration a stored analysis
+    used (recorded geometry, plus the as-run tx / Wedge when the record has them)."""
+    ref = dict((crec or {}).get("geometry") or {})
+    if not ref or not geom:
+        return False
+    for k in ("tx", "wedge_deg"):
+        if as_run and as_run.get(k) is not None:
+            ref[k] = float(as_run[k])
+    for k, v in ref.items():
+        g = geom.get(k, 0.0 if k in ("tx", "wedge_deg") else None)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if g is None or not np.isclose(float(g), float(v), rtol=1e-9, atol=1e-9):
+                return True
+        elif v != g:
+            return True
+    return False
 
 
 # Detector-view preview arrays stored per panel in the project record.
@@ -438,6 +458,15 @@ class PanelCard(QtWidgets.QWidget):
             "im_trans_in_file": bool(g.get("im_trans_in_file", False)),
         }
         self._calib_path = path
+        # The file as loaded travels with every analysis record (calibration_record),
+        # so a project still has it when the file later moves, changes or disappears.
+        self._calib_text = None
+        try:
+            p = Path(path)
+            if p.is_file() and p.stat().st_size <= self._CALIB_TEXT_MAX_BYTES:
+                self._calib_text = p.read_text(errors="replace")
+        except OSError:
+            pass
 
         tx = float(g.get("tx") or 0.0)
         self._calib_info = {
@@ -475,8 +504,12 @@ class PanelCard(QtWidgets.QWidget):
             ("ty (°)", f"{g.get('ty', 0.0):.4f}"),
             ("tz (°)", f"{g.get('tz', 0.0):.4f}"),
         ]
-        if info.get("tx"):
+        if "tx" in g:
+            rows.append(("tx (°, applied)", f"{float(g['tx'] or 0.0):.4f}"))
+        elif info.get("tx"):
             rows.append(("tx (°, file only)", f"{info['tx']:.4f}"))
+        if "wedge_deg" in g:
+            rows.append(("Wedge (°, applied)", f"{float(g['wedge_deg'] or 0.0):.4f}"))
         ny, nz = g.get("nrpixels_y"), g.get("nrpixels_z")
         rows.append(("detector (px)", f"{ny} × {nz}" if ny and nz else "—"))
         rows.append(("im_trans", str(g["im_trans"]) if g.get("im_trans") else "none"))
@@ -517,28 +550,33 @@ class PanelCard(QtWidgets.QWidget):
         original calibration file: its path (hashed by the project writer),
         the parsed geometry, and the file's own text when still readable."""
         rec = {"path": self._calib_path, "geometry": dict(self._geometry) if self._geometry else None}
-        if self._calib_path:
-            try:
-                p = Path(self._calib_path)
-                if p.is_file() and p.stat().st_size <= self._CALIB_TEXT_MAX_BYTES:
-                    rec["file_name"] = p.name
-                    rec["file_text"] = p.read_text(errors="replace")
-            except OSError:
-                pass
+        text = getattr(self, "_calib_text", None)
+        if text is not None:                 # the file as loaded (or as embedded in a restored project)
+            rec["file_name"] = Path(self._calib_path).name if self._calib_path else \
+                (self._calib_info or {}).get("file")
+            rec["file_text"] = text
         return rec
 
-    def restore_calibration_record(self, rec: dict) -> bool:
-        """Adopt a recorded calibration whose original file is not available
-        (e.g. a project opened on another machine). Returns False if the
+    def restore_calibration_record(self, rec: dict, as_run: Optional[dict] = None,
+                                   note: Optional[str] = None) -> bool:
+        """Adopt a recorded calibration (the analysis's embedded copy: parsed
+        geometry + the file's text), e.g. a project opened on another machine or
+        a calibration file changed since the analysis ran. ``as_run`` is the
+        recorded ``geometry_cfg`` (its tx / Wedge are kept). Returns False if the
         record carries no geometry."""
         geom = (rec or {}).get("geometry")
         if not geom:
             return False
         self._geometry = dict(geom)
+        # as-run instrument corrections (tx, Wedge) recorded with the analysis's geometry
+        for k in ("tx", "wedge_deg"):
+            if as_run and as_run.get(k) is not None:
+                self._geometry[k] = float(as_run[k])
         self._calib_path = rec.get("path")
+        self._calib_text = rec.get("file_text")
         self._calib_info = {"file": rec.get("file_name") or "embedded calibration",
-                            "source": "embedded", "tx": 0.0,
-                            "notes": ["The original file was not found, so this embedded copy is used."]}
+                            "source": "embedded", "tx": float(self._geometry.get("tx") or 0.0),
+                            "notes": [note or "The original file was not found, so this embedded copy is used."]}
         self._show_calib_link()
         return True
 
@@ -1062,7 +1100,15 @@ class SolveCellTab(QtWidgets.QWidget):
         lv2.addRow(self._leftover_run_status)
         mv.addWidget(grp_leftover)
 
+        # ── 6-8: from the solved lattice to a refined structure (midas-sx) ──
         self._prog = QtWidgets.QProgressBar(); self._prog.setVisible(False); self._prog.setRange(0, 0)
+        self._structure_sig = None
+        self._structure = StructureStages(
+            session=self._structure_session, project_path=self._project_path,
+            log=self._log_line, set_busy=self._prog.setVisible, finish_stage=self._finish_stage,
+            warn=lambda t, m: self._warn_or_record(t, m), worker_cls=SolveCellWorker, parent_widget=self)
+        for g in self._structure.groups:
+            mv.addWidget(g)
         mv.addWidget(self._prog)
         mv.addStretch(1)
         split.addWidget(mid_scroll)
@@ -1093,6 +1139,9 @@ class SolveCellTab(QtWidgets.QWidget):
         self._view_tabs.currentChanged.connect(self._refresh_contamination)
         self._inspector = SpotInspector()
         self._view_tabs.addTab(self._inspector, "Spot inspector")
+        self._structure_view = StructureView()
+        self._view_tabs.addTab(self._structure_view, "Structure")
+        self._structure.recordsChanged.connect(self._on_structure_records)
         self._view_tabs.currentChanged.connect(self._refresh_diagnostics)
         right.addWidget(self._view_tabs)
 
@@ -1337,10 +1386,11 @@ class SolveCellTab(QtWidgets.QWidget):
         return prod
 
     def _other_spot_rows(self, idx: int) -> list:
-        """Every candidate spot that domain ``idx`` has NOT claimed, tagged with its owner."""
+        """Every candidate spot that domain ``idx`` has NOT claimed, tagged with its owner, plus
+        the spots the material filter removed (owner ``flagged: …``)."""
         return viz_products.other_spot_rows(
             self._candidate_df, [d["claimed_index"] for d in self._domains],
-            [d["label"] for d in self._domains], idx)
+            [d["label"] for d in self._domains], idx, flagged=self._flagged_df)
 
     def _frame_manifest(self) -> Optional[pd.DataFrame]:
         prod = self._viz_products.get("frame_manifest")
@@ -1379,20 +1429,41 @@ class SolveCellTab(QtWidgets.QWidget):
         pred = prod["tables"]["predictions"]
         snaps = self._ingest_snapshots()
         spots = {r["spot_id"]: r for r in self._display_spot_rows(include_hidden=True)}
+        vis = pred[pred.visibility == "visible"]
+        # step 6 (recover missed spots) knows what the raw frames hold at each crossing, and the
+        # structure model's space group which crossings cannot diffract
+        lst = None
+        srec = self._structure.records().get("recover") if getattr(self, "_structure", None) else None
+        if srec is not None and len(vis):
+            try:
+                from midas_gui.solve_cell import structure as sc_structure
+                lst = sc_structure.lattice_crossing_status(
+                    srec, self._domains[idx]["label"], vis[["qx", "qy", "qz"]].to_numpy(float),
+                    vis.panel_id.to_numpy(), vis.omega_deg.to_numpy())
+            except Exception as exc:          # advisory overlay: never block the view
+                notes.append(f"step-6 status unavailable ({type(exc).__name__}: {exc})")
         rows = []
-        for n, p in enumerate(pred[pred.visibility == "visible"].itertuples()):
+        for n, p in enumerate(vis.itertuples()):
             if self._on_masked_pixel(int(p.panel_id), p.row, p.col):
                 continue                  # dead/gap/masked area: never a measurable spot
             sid = int(p.observed_spot_id)
             obs = spots.get(sid) if sid >= 0 else None
             near_id = int(getattr(p, "nearby_spot_id", -1))
             near_owner = str(getattr(p, "nearby_owner", "") or "")
+            rstat = str(lst["status"].iat[n]) if lst is not None else ""
+            absent = bool(lst["absent"].iat[n]) if lst is not None else False
             if obs:
                 category = "Lattice point · observed"
+            elif rstat == "recovered":
+                category = "Lattice point · recovered from raw frames"
+            elif near_id >= 0 and near_owner.startswith(viz_products.FLAGGED_OWNER_PREFIX):
+                category = "Lattice point · spot nearby, flagged by material filter"
             elif near_id >= 0 and near_owner == "unassigned":
                 category = "Lattice point · spot nearby, unassigned"
             elif near_id >= 0:
                 category = "Lattice point · spot nearby, other domain"
+            elif absent:
+                category = "Lattice point · systematically absent"
             else:
                 category = "Lattice point · not observed"
             row = {"spot_id": f"{prefix}:{n}", "lattice": True, "category": category,
@@ -1403,6 +1474,9 @@ class SolveCellTab(QtWidgets.QWidget):
                    "qsample_x": float(p.qx), "qsample_y": float(p.qy), "qsample_z": float(p.qz),
                    "pred_omega": float(p.omega_deg), "pred_row": float(p.row), "pred_col": float(p.col),
                    "observed_spot_id": sid if obs else None}
+            if lst is not None:
+                row.update(ref_hkl=(int(lst["H"].iat[n]), int(lst["K"].iat[n]), int(lst["L"].iat[n])),
+                           recover_status=rstat, recover_isig=float(lst["isig"].iat[n]), sg_absent=absent)
             src = obs or {"omega_deg": p.omega_deg, "row": p.row, "col": p.col}
             row.update(omega_deg=float(src["omega_deg"]), row=float(src["row"]), col=float(src["col"]))
             if obs is not None and "loaded_frame_idx" in obs:
@@ -1413,13 +1487,18 @@ class SolveCellTab(QtWidgets.QWidget):
                     row["loaded_frame_idx"] = int(f)
             rows.append(row)
         st = prod["meta"]["stats"]
+        cnt = lambda tail: sum(r["category"].endswith(tail) for r in rows)
         n_obs = sum(r["observed_spot_id"] is not None for r in rows)
-        n_un = sum(r["category"].endswith("unassigned") for r in rows)
-        n_oth = sum(r["category"].endswith("other domain") for r in rows)
-        notes.append(f"{self._domains[idx]['label']}: {n_obs} observed / {n_un} spot nearby but unassigned / "
-                     f"{n_oth} spot nearby in another domain / {len(rows) - n_obs - n_un - n_oth} nothing there "
+        n_rec, n_fl = cnt("recovered from raw frames"), cnt("flagged by material filter")
+        n_un, n_oth = cnt("unassigned"), cnt("other domain")
+        n_abs, n_none = cnt("systematically absent"), cnt("not observed")
+        notes.append(f"{self._domains[idx]['label']}: {n_obs} observed / {n_rec} recovered from raw frames (step 6) / "
+                     f"{n_fl} spot nearby flagged by material filter / {n_un} spot nearby but unassigned / "
+                     f"{n_oth} spot nearby in another domain / {n_abs} systematically absent / {n_none} nothing there "
                      f"(on-panel lattice crossings); RMS Δrow/Δcol {st.get('rms_d_row', float('nan')):.2f}/"
-                     f"{st.get('rms_d_col', float('nan')):.2f} px")
+                     f"{st.get('rms_d_col', float('nan')):.2f} px"
+                     + ("" if lst is not None else " — run step 6 (Recover missed spots) to search the raw frames "
+                        "at the 'nothing there' crossings"))
         return rows
 
     def _refresh_overlays(self):
@@ -1455,7 +1534,8 @@ class SolveCellTab(QtWidgets.QWidget):
             notes.append("a*, b*, c*: needs a solved domain")
         # Lattice points replace the observed-spot cloud (see _refresh_recip_view).
         lattice = self._lattice_point_rows(idx, notes) if (self._ov_pred.isChecked() and idx is not None) else None
-        key = None if lattice is None else (idx, len(lattice), round(sum(r["pred_row"] for r in lattice), 6))
+        key = None if lattice is None else (idx, len(lattice), round(sum(r["pred_row"] for r in lattice), 6),
+                                            tuple(sorted(r["category"] for r in lattice)))
         if key != self._lattice_key or (lattice is None) != (self._lattice_rows is None):
             self._lattice_key, self._lattice_rows = key, lattice
             self._refresh_recip_view()
@@ -1581,6 +1661,31 @@ class SolveCellTab(QtWidgets.QWidget):
         top = max([np.arcsinh(max(h, 200.0) / cof) for _l, h in prod["meta"]["clim"].values()] or [1.0])
         self._recip_view.set_frame_patches(patches, clim=(0.0, float(top)), cmap=self._ov_patch_cmap.currentText())
         return ["Patches: " + "; ".join(notes)]
+
+    def _store_report(self, name: str, report: dict):
+        """Keep an advisory result (phase screen, panel alignment) with the analysis in the project."""
+        from midas_gui.solve_cell.headless import _json_safe
+        self._viz_products[name] = {"meta": {"inputs": {"kind": "report"}, "report": _json_safe(report)}}
+        self._viz_unsaved.add(name)
+        self._persist_viz()
+
+    def _restore_reports(self):
+        """Advisory results stored with the analysis (see _store_report / _snapshot_ingest)."""
+        rep_of = lambda n: ((self._viz_products.get(n) or {}).get("meta") or {}).get("report")
+        ph = rep_of("phase_screen")
+        if ph is not None:
+            self._phase_rows = [dict(r, UB=np.asarray(r["UB"], float)) if r.get("UB") is not None else dict(r)
+                                for r in (ph.get("rows") or [])]
+        al = rep_of("panel_alignment")
+        if al is not None:
+            al = dict(al)
+            al["offsets"] = {int(k): float(v) for k, v in (al.get("offsets") or {}).items()}
+            self._align_result = al
+        tune = (self._sc_ingest_meta or {}).get("tune_suggestion")
+        if tune is not None:
+            self._tune_result = tune
+            if getattr(self, "_tune_apply_btn", None) is not None:
+                self._tune_apply_btn.setEnabled(True)
 
     def _persist_viz(self):
         """Store newly computed products in the open project (best-effort)."""
@@ -1759,8 +1864,12 @@ class SolveCellTab(QtWidgets.QWidget):
         self._spot_rows_by_id = {r["spot_id"]: r for r in rows}
         groups = []
         for cat, color, label in (("observed", "#38d9a9", "predicted · observed"),
+                                  ("recovered from raw frames", "#4dabf7", "predicted · recovered from raw frames"),
+                                  ("spot nearby, flagged by material filter", "#ff6b6b",
+                                   "predicted · spot flagged by material filter"),
                                   ("spot nearby, unassigned", "#ffd43b", "predicted · spot nearby, unassigned"),
                                   ("spot nearby, other domain", "#da77f2", "predicted · spot nearby, other domain"),
+                                  ("systematically absent", "#868e96", "predicted · systematically absent"),
                                   ("not observed", "#ffa94d", "predicted · nothing there")):
             sel = [r for r in rows if r["category"] == f"Lattice point · {cat}"]
             xyz = tuple(np.array([r[c] for r in sel], float) for c in ("qsample_x", "qsample_y", "qsample_z"))
@@ -1769,10 +1878,12 @@ class SolveCellTab(QtWidgets.QWidget):
         self._recip_view.clear_scalar_bar()
         self._recip_view.set_fitted_overlay(None, None)
         self._update_recip_selection()
+        n = [len(g[3]) for g in groups]
         self._recip_stats.setText(
-            f"Lattice points: {len(groups[0][3])} observed (green), {len(groups[1][3])} spot nearby but "
-            f"unassigned (yellow), {len(groups[2][3])} spot nearby in another domain (purple), "
-            f"{len(groups[3][3])} nothing there (orange) — uncheck to return to the indexed spots")
+            f"Lattice points: {n[0]} observed (green), {n[1]} recovered from the raw frames by step 6 (blue), "
+            f"{n[2]} spot flagged by the material filter (red), {n[3]} spot nearby but unassigned (yellow), "
+            f"{n[4]} spot nearby in another domain (purple), {n[5]} systematically absent in the model's space "
+            f"group (grey), {n[6]} nothing there (orange) — uncheck to return to the indexed spots")
 
     @staticmethod
     def _spot_description(row):
@@ -1793,6 +1904,11 @@ class SolveCellTab(QtWidgets.QWidget):
                 dr, dc, do = row["nearby_delta"]
                 detail.append(f"spot {row['nearby_spot_id']} ({row['nearby_owner']}) is nearby: "
                               f"Δrow {dr:+.1f}, Δcol {dc:+.1f} px, Δω {do:+.2f}° from the prediction")
+            if row.get("ref_hkl") is not None:
+                detail.append(f"model hkl {tuple(row['ref_hkl'])}" + (" (space-group absent)" if row.get("sg_absent") else ""))
+            if row.get("recover_status"):
+                isg = row.get("recover_isig")
+                detail.append(f"step 6: {row['recover_status']}" + (f", I/σ {isg:.1f}" if isg == isg and isg is not None else ""))
         else:
             head = [f"Spot {row['spot_id']}", row["category"]]
             detail = []
@@ -2728,6 +2844,9 @@ class SolveCellTab(QtWidgets.QWidget):
         self._tune_btn.setEnabled(True); self._ingest_btn.setEnabled(True)
         self._prog.setVisible(False)
         self._tune_result = result
+        if self._sc_ingest_meta is not None:       # an analysis is open: keep it with that record too
+            self._sc_ingest_meta["tune_suggestion"] = self._tune_json()
+            self._mark_sc_dirty("ingest")
         sg = result["suggestion"]
         summary = (f"sectors {sg['sector_candidates']}, threshold {sg['blob_thresh']:g}, "
                    f"min_vol {sg['blob_minvol']}, min_frames {sg['blob_minframes']}, "
@@ -2988,6 +3107,12 @@ class SolveCellTab(QtWidgets.QWidget):
             "pooled_dir": str(self._pooled_dir) if self._pooled_dir else None,
             "status_text": self._ingest_status.text(),
         }
+        if self._tune_result is not None:
+            self._sc_ingest_meta["tune_suggestion"] = self._tune_json()
+
+    def _tune_json(self) -> dict:
+        from midas_gui.solve_cell.headless import _json_safe
+        return _json_safe(self._tune_result)
 
     def _mark_sc_dirty(self, stage: str):
         """A diamond/index stage changed in memory: snapshot the parameters it
@@ -3010,6 +3135,7 @@ class SolveCellTab(QtWidgets.QWidget):
             self._sc_dirty = set(project.SOLVE_CELL_STAGES)
         if not self._sc_dirty:
             self._persist_viz()     # products computed since the last write (e.g. frame patches)
+            self._structure.flush()
             return
         dirty = set(self._sc_dirty)
         try:
@@ -3032,6 +3158,8 @@ class SolveCellTab(QtWidgets.QWidget):
         self._sc_dirty.clear()
         self._sc_record_path = path
         self._persist_viz()
+        if "index" in dirty:            # rewriting the index section dropped the structure steps
+            self._structure.flush(rewrite_all=True)
         self._log.append(f"Solve Cell record updated in project ({', '.join(sorted(dirty))}).")
 
     def _write_sc_ingest(self, path: str):
@@ -3117,10 +3245,29 @@ class SolveCellTab(QtWidgets.QWidget):
                 "active_panel": imeta.get("active_panel"),
                 "next_panel_id": imeta.get("next_panel_id", 1),
             })
+        # Calibration: the analysis keeps its own as-run copy (parsed geometry, file text, tx /
+        # Wedge), so it never depends on the original file still existing or being unchanged.
         for k, prec in panels_rec.items():
             card = self._panels.get(int(k))
-            if card is not None and not card.has_calibration():
-                card.restore_calibration_record(prec.get("calibration"))
+            if card is None:
+                continue
+            crec, as_run = prec.get("calibration"), prec.get("geometry_cfg")
+            if not card.has_calibration():
+                if card.restore_calibration_record(crec, as_run):
+                    self._log.append(f"Panel {k}: calibration file not available -- using the copy embedded "
+                                     "in the project.")
+            elif _calibration_differs(card._geometry, crec, as_run):
+                if restore_config:
+                    only_corr = not _calibration_differs(card._geometry, crec, None)
+                    why = ("The calibration file matches; the analysis also applied tx / Wedge corrections, "
+                           "which are kept from the project." if only_corr else
+                           "The calibration file on disk differs from the one this analysis used, so the "
+                           "analysis's embedded copy is loaded.")
+                    card.restore_calibration_record(crec, as_run, note=why)
+                    self._log.append(f"Panel {k}: {why}")
+                else:
+                    self._log.append(f"⚠ Panel {k}: its current calibration differs from the one the stored "
+                                     "analysis used (the analysis keeps its own copy).")
 
         # ── ingest ──
         self._reset_ingest_results()
@@ -3195,6 +3342,7 @@ class SolveCellTab(QtWidgets.QWidget):
         self._sc_ingest_meta = imeta
         self._viz_products = dict(record.get("viz") or {})
         self._viz_unsaved = set()
+        self._restore_reports()
         self._show_cached_volume()
         self._show_cached_shoeboxes()
         self._refresh_recip_view()
@@ -3206,6 +3354,9 @@ class SolveCellTab(QtWidgets.QWidget):
                                "index": {k: xmeta[k] for k in ("fields",) if k in xmeta}}
         self._sc_dirty = set()
         self._sc_record_path = self._project_path()
+        self._sync_structure_stages()
+        self._structure.restore(record.get("structure"))
+        self._sync_structure_stages()
         self._log.append(
             f"Restored Solve Cell analysis from project ({len(spots)} spots, "
             f"{len(self._domains)} domain(s), last stage: {record.get('last_stage')}).")
@@ -3742,6 +3893,7 @@ class SolveCellTab(QtWidgets.QWidget):
         self._phase_btn.setEnabled(True); self._ab_btn.setEnabled(self._candidate_df is not None)
         self._prog.setVisible(False)
         self._phase_rows = result["rows"]
+        self._store_report("phase_screen", {"rows": self._phase_rows})
         top = self._phase_rows[0] if self._phase_rows else None
         note = (f"{top['name']}: {top['best_n']}/{top['n_spots']} spots vs decoys "
                 f"{top['decoy_mean']:.0f}±{top['decoy_sd']:.0f} (max {top['decoy_max']}), z={top['z']:.1f} "
@@ -3851,6 +4003,7 @@ class SolveCellTab(QtWidgets.QWidget):
         self._align_btn.setEnabled(True)
         self._prog.setVisible(False)
         self._align_result = result
+        self._store_report("panel_alignment", result)
         offs = ", ".join(f"panel {p}: {v:+.2f}°" for p, v in sorted(result["offsets"].items()))
         note = (f"matched {result['n_matched_before']} → {result['n_matched_after']} of {result['n_spots']} "
                 f"(tol {result['tol']:g}); rms {result['rms_before']:.4f} → {result['rms_after']:.4f} Å⁻¹; {offs}")
@@ -3905,6 +4058,9 @@ class SolveCellTab(QtWidgets.QWidget):
             for k in ("ome_start", "ome_end"):
                 if k in fields:
                     fields[k] = float(fields[k]) + dlt
+        if self._sc_ingest_meta is not None:
+            self._sc_ingest_meta.setdefault("applied_panel_offsets", []).append(
+                {str(p): v for p, v in offsets.items()})
         # everything downstream was computed at the old omegas
         self._reset_ingest_results()
         self._viz_products = {k: v for k, v in self._viz_products.items() if k == "frame_manifest"}
@@ -4105,6 +4261,55 @@ class SolveCellTab(QtWidgets.QWidget):
         self._leftover_status.setText(f"{n} spot(s) not yet assigned to a domain")
         self._leftover_btn.setEnabled(n > 0 and len(self._domains) > 0)
         self._ks5_fill_btn.setEnabled(len(self._domains) > 0)
+        self._sync_structure_stages()
+
+    # ── stages 6-8: structure (solve_cell_structure_view.StructureStages) ──
+
+    def _log_line(self, text: str):
+        self._log.append(text)
+
+    def _structure_domains(self) -> list:
+        return [d for d in self._domains if not d.get("hidden")]
+
+    def _sync_structure_stages(self):
+        """Enable steps 6-8 when a domain exists, and clear their results when the
+        spots or the domains they were computed from changed."""
+        st = getattr(self, "_structure", None)
+        if st is None:
+            return
+        sig = (id(self._spots_df), id(self._candidate_df),
+               tuple((d["label"], len(d["claimed_index"]),
+                      round(float(np.nansum(np.asarray(d["result"].get("UB", np.nan), float))), 9))
+                     for d in self._domains))
+        if self._structure_sig is not None and sig != self._structure_sig:
+            st.invalidate("the spots or domains changed")
+        self._structure_sig = sig
+        st.update_enabled(bool(self._structure_domains()) and self._sc_ingest_meta is not None)
+
+    def _structure_session(self) -> Optional[dict]:
+        """The in-memory analysis in ``project.read_solve_cell``'s shape, for
+        ``structure.inputs_from_record`` (visible domains only)."""
+        if self._spots_df is None or self._sc_ingest_meta is None:
+            return None
+        panels = {}
+        for k in self._sc_ingest_meta.get("panels", {}):
+            pid = int(k)
+            mask = (self._ingest_preview_by_panel.get(pid) or {}).get("mask")
+            panels[solve_pipeline.panel_dir_name(pid)] = {} if mask is None else {"mask": np.asarray(mask)}
+        doms = self._structure_domains()
+        return {
+            "ingest": {"meta": self._sc_ingest_meta, "spots_df": self._spots_df, "panels": panels},
+            "diamond": {"flagged_df": self._flagged_df} if self._flagged_df is not None else None,
+            "index": {"meta": {"domains": [{"label": d["label"], "result": d["result"]} for d in doms]},
+                      "domains": [{"claimed_index": np.asarray(d["claimed_index"])} for d in doms]},
+        }
+
+    def _on_structure_records(self, records: dict):
+        self._structure_view.set_records(records)
+        if getattr(self, "_ov_pred", None) is not None and self._ov_pred.isChecked():
+            self._refresh_overlays()          # lattice points use step 6's raw-frame search
+        if records:
+            self._view_tabs.setCurrentWidget(self._structure_view)
 
     # ── stage 5: index remaining spots ──────────────────────────────
 

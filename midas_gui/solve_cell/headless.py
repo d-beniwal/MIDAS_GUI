@@ -653,7 +653,8 @@ def _build_panel(p: dict, spec: dict, mask_cfg: dict, live_cfg: dict, blobs_cfg:
     info = {"spec": p, "shape": shape, "lo": lo, "hi": hi, "om": om,
             "geometry_rec": geometry_rec, "calib_record": calib_record, "tx": tx,
             "geometry": geometry, "loader": loader_rec, "wedge_deg": wedge, "tx_used": tx_used,
-            "side": omega_map.panel_side(geometry), "t_first": t_first, "t_last": t_last}
+            "side": omega_map.panel_side(geometry), "t_first": t_first, "t_last": t_last,
+            "user_mask": user_mask}
     return pid, cfg, info
 
 
@@ -888,6 +889,8 @@ def _run(spec: dict, result: dict, project) -> None:
                                  "loaded_frame_index": None if lfi is None else int(lfi) + info["lo"]},
             }
             arrays = {n: np.asarray(preview[n]) for n in _PREVIEW_ARRAYS if preview.get(n) is not None}
+            if info.get("user_mask") is not None:       # the mask file's content, as the GUI stores it
+                arrays["user_mask"] = np.asarray(info["user_mask"]) != 0
             panel_arrays[solve_pipeline.panel_dir_name(pid)] = arrays
         ingest_meta = {
             "pooled": pooled, "summary": ing_summary, "panels": panels_meta, "fields": fields,
@@ -900,6 +903,9 @@ def _run(spec: dict, result: dict, project) -> None:
             # not read by the GUI; provenance of the headless run
             "headless": {"frame_ranges": {str(pid): [i["lo"], i["hi"]] for pid, i in panel_info.items()}},
         }
+        ingest_meta["headless"]["omega"] = _json_safe(result.get("omega") or {})
+        ingest_meta["headless"]["instrument"] = _json_safe(spec.get("instrument") or {})
+        ingest_meta["headless"]["spec"] = _json_safe({k: v for k, v in spec.items() if k != "panels"})
         ingest_meta["headless"]["groups"] = {"source": group_source,
                                              "groups": {str(k): v for k, v in groups.items()}}
         if len(spots) == 0:
@@ -1157,7 +1163,15 @@ def _reclaim(r: dict, g_all, avail, ang_tol_deg: float, sigma_g: float, frac_tol
             return ok, res
         if prev is not None and np.array_equal(ok, prev):
             break
-        res = solve_pipeline.refit_domain(hkl[ok].astype(int), g_all[ok], sigma_g)
+        try:
+            res_new = solve_pipeline.refit_domain(hkl[ok].astype(int), g_all[ok], sigma_g)
+        except ValueError as exc:
+            # e.g. the gated hkl are coplanar: the cell is not determined in every direction.
+            # Keep the last claim that could be refit (or the seed's claim, with the seed result).
+            print(f"[solve-cell] headless: re-claim refit failed ({str(exc).split(':')[0]}); "
+                  "keeping the previous claim")
+            return (prev if prev is not None else ok), res
+        res = res_new
         UB = np.asarray(res["UB"], float)
         prev = ok
     return ok, res

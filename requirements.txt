@@ -167,6 +167,8 @@ pillow==13.0.0                  # imported directly by solve_cell/headless.py (a
 # parallel path with bit-identical output. Switch to the next PyPI release
 # once it carries max_workers.
 midas-defect==0.10.0
+# Solve Cell steps 6-8 (structure refinement); alpha, optional extra "structure" in pyproject.toml.
+midas-sx==0.0.1
 # midas-defect's own direct dependencies (pulled in transitively) -- pinned
 # explicitly for the same reproducibility reason as the block above.
 midas-ddd==0.1.2
