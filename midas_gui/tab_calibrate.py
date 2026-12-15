@@ -143,6 +143,19 @@ class _TitleOnlyToolTip(QtCore.QObject):
         return False
 
 
+class _BottomTabs(QtWidgets.QTabWidget):
+    """The plots/Results/Log tab strip under the image viewer.
+
+    A stock QTabWidget reports the largest minimum height of ANY page (the
+    cake pages need ~250 px) as its own, so once a tall page had been shown
+    the splitter handle could no longer be dragged below that. Here the
+    minimum is just the tab bar plus a sliver: the pages clip instead, and
+    the strip can be dragged to any height (or down to the tab bar alone)."""
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(0, self.tabBar().sizeHint().height() + 4)
+
+
 class CalibrationTab(QtWidgets.QWidget):
     calibrationDone = QtCore.pyqtSignal(object)   # AutoCalibrationResult
     pullGeometry = QtCore.pyqtSignal()            # request geometry from Data Viewer
@@ -1070,6 +1083,15 @@ class CalibrationTab(QtWidgets.QWidget):
             pf3.addWidget(lw, r, c); pf3.addWidget(w, r, c + 1)
         pf3.setColumnStretch(4, 1)
         pv.addLayout(pf3)
+        _psb_row = QtWidgets.QHBoxLayout()
+        self._panel_shifts_btn = QtWidgets.QPushButton("Panel shifts…")
+        self._panel_shifts_btn.setEnabled(False)
+        self._panel_shifts_btn.setToolTip(
+            "Show each module's fitted shift and rotation (enabled once a "
+            "multi-panel calibration is on screen).")
+        self._panel_shifts_btn.clicked.connect(self._show_panel_shifts_popup)
+        _psb_row.addWidget(self._panel_shifts_btn); _psb_row.addStretch(1)
+        pv.addLayout(_psb_row)
         self._panel_preset.currentTextChanged.connect(self._apply_panel_preset)
         for w in (self._pn_y, self._pn_z, self._ps_y, self._ps_z, self._pg_y, self._pg_z):
             w.valueChanged.connect(self._sync_panel_preset_label)
@@ -1250,7 +1272,7 @@ class CalibrationTab(QtWidgets.QWidget):
         icl.addWidget(self._build_frame_scrub_bar())
         right.addWidget(img_container)
 
-        bot = QtWidgets.QTabWidget()
+        bot = _BottomTabs()
         self._prof_view = ProfileViewer()
         ptb = self._prof_view._toolbar_layout
         self._cal_r_bin = _fspin(0.1, 20.0, 2, 1.0, "px"); self._cal_r_bin.setFixedWidth(78)
@@ -1312,16 +1334,7 @@ class CalibrationTab(QtWidgets.QWidget):
         self._ps_summary.setWordWrap(True)
         self._ps_summary.setStyleSheet(f"color:{S.MUTED};font-size:11px")
         _psl.addWidget(self._ps_summary)
-        self._ps_table = QtWidgets.QTableWidget(0, 7)
-        self._ps_table.setHorizontalHeaderLabels(
-            ["Module", "Col (Y)", "Row (Z)", "dY (px)", "dZ (px)",
-             "|shift| (px)", "dθ (°)"])
-        self._ps_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-        self._ps_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-        self._ps_table.setAlternatingRowColors(True)
-        self._ps_table.verticalHeader().setVisible(False)
-        self._ps_table.horizontalHeader().setSectionResizeMode(
-            QtWidgets.QHeaderView.Stretch)
+        self._ps_table = self._new_panel_shift_table()
         _psl.addWidget(self._ps_table, 1)
         self._ps_shown = False
         self._log = LogPanel()
@@ -1333,6 +1346,20 @@ class CalibrationTab(QtWidgets.QWidget):
         right.setStretchFactor(0, 3); right.setStretchFactor(1, 1)
         right.setSizes([680, 320])
         self._bot_tabs = bot
+        self._right_split = right
+        # "—" / "+" in the tab bar's corner: fold the strip down to its tab
+        # bar and back (the Data/Controls panels' minimise, for this strip).
+        self._bot_saved_sizes = None
+        self._bot_toggle_btn = QtWidgets.QToolButton()
+        self._bot_toggle_btn.setText("—")
+        self._bot_toggle_btn.setAutoRaise(True)
+        self._bot_toggle_btn.setToolTip(
+            "Minimise this panel to its tab bar (drag the divider, or click "
+            "a tab, to bring it back).")
+        self._bot_toggle_btn.clicked.connect(self._toggle_bottom_tabs)
+        bot.setCornerWidget(self._bot_toggle_btn, QtCore.Qt.TopRightCorner)
+        bot.tabBarClicked.connect(lambda _i: self._set_bottom_collapsed(False))
+        right.splitterMoved.connect(lambda *_: self._sync_bottom_toggle())
         right.setMinimumWidth(320)
         split.addWidget(right)
         split.setStretchFactor(0, 0); split.setStretchFactor(1, 0); split.setStretchFactor(2, 1)
@@ -1509,15 +1536,44 @@ class CalibrationTab(QtWidgets.QWidget):
             return None, None, None, "module shifts of this result unreadable"
         return arrs[0], arrs[1], int(getattr(res, "fix_panel_id", 0) or 0), ""
 
-    def _refresh_panel_shifts_tab(self, result=None):
-        """Show/hide the "Panel Shifts" tab for ``result`` (default: the fit
-        on screen). Present only when that result refined module shifts; the
-        table lists every module's shift (px) and rotation (°), module ids as
-        the backend numbers them (id = iy × n_z + iz)."""
-        if not hasattr(self, "_ps_tab"):
+    def _bottom_is_collapsed(self) -> bool:
+        sizes = self._right_split.sizes()
+        return len(sizes) > 1 and sizes[1] <= self._bot_tabs.minimumSizeHint().height() + 6
+
+    def _sync_bottom_toggle(self):
+        col = self._bottom_is_collapsed()
+        self._bot_toggle_btn.setText("+" if col else "—")
+        self._bot_toggle_btn.setToolTip(
+            "Expand this panel" if col else
+            "Minimise this panel to its tab bar (drag the divider, or click "
+            "a tab, to bring it back).")
+
+    def _set_bottom_collapsed(self, collapse: bool):
+        sp = self._right_split
+        sizes = sp.sizes()
+        if len(sizes) < 2:
             return
+        total = sum(sizes)
+        if collapse and not self._bottom_is_collapsed():
+            self._bot_saved_sizes = list(sizes)
+            h = self._bot_tabs.minimumSizeHint().height()
+            sp.setSizes([max(total - h, 1), h])
+        elif not collapse and self._bottom_is_collapsed():
+            saved = self._bot_saved_sizes
+            if not saved or saved[1] <= self._bot_tabs.minimumSizeHint().height() + 6:
+                saved = [int(total * 0.68), int(total * 0.32)]
+            k = total / max(sum(saved), 1)
+            sp.setSizes([int(saved[0] * k), total - int(saved[0] * k)])
+        self._sync_bottom_toggle()
+
+    def _toggle_bottom_tabs(self):
+        self._set_bottom_collapsed(not self._bottom_is_collapsed())
+
+    def _fill_panel_shift_table(self, table, summary, res) -> bool:
+        """Fill ``table`` / ``summary`` with the module shifts of ``res``;
+        False (nothing touched) when it has none. Shared by the Panel Shifts
+        tab and its pop-up. Module ids are the backend's (id = iy × n_z + iz)."""
         from midas_gui.calib import panel_shift_arrays
-        res = result if result is not None else (self._calib_result or self._result)
         pl = getattr(res, "panel_layout", None) if res is not None else None
         arrs = None
         if pl:
@@ -1525,18 +1581,13 @@ class CalibrationTab(QtWidgets.QWidget):
                 arrs = panel_shift_arrays(res)
             except Exception:
                 arrs = None
-        bot = self._bot_tabs
-        idx = bot.indexOf(self._ps_tab)
         if arrs is None:
-            if idx >= 0:
-                bot.removeTab(idx)
-            self._ps_table.setRowCount(0)
-            return
+            return False
         dyz, dth = arrs
         n_z = int(pl["n_z"]); fix = int(getattr(res, "fix_panel_id", 0) or 0)
         mag = np.hypot(dyz[:, 0], dyz[:, 1])
-        self._ps_table.setRowCount(len(dyz))
-        bold = QtGui.QFont(self._ps_table.font()); bold.setBold(True)
+        table.setRowCount(len(dyz))
+        bold = QtGui.QFont(table.font()); bold.setBold(True)
         for i in range(len(dyz)):
             cells = [str(i), str(i // n_z), str(i % n_z),
                      f"{dyz[i, 0]:+.4f}", f"{dyz[i, 1]:+.4f}",
@@ -1547,16 +1598,65 @@ class CalibrationTab(QtWidgets.QWidget):
                 if i == fix:
                     it.setFont(bold)
                     it.setToolTip("Fixed (reference) module: held at zero shift.")
-                self._ps_table.setItem(i, c, it)
+                table.setItem(i, c, it)
         worst = int(np.argmax(mag))
-        self._ps_summary.setText(
+        summary.setText(
             f"{len(dyz)} modules ({int(pl['n_y'])} × {n_z}), reference module "
             f"{fix} (bold, held at zero). Largest shift: module {worst}, "
             f"{mag[worst]:.3f} px; RMS {float(np.sqrt(np.mean(mag ** 2))):.3f} px; "
             f"largest rotation {float(np.max(np.abs(dth))):.3f}°. "
             "Positive dY/dZ move the module's pixels toward +Y/+Z.")
+        return True
+
+    def _new_panel_shift_table(self):
+        t = QtWidgets.QTableWidget(0, 7)
+        t.setHorizontalHeaderLabels(
+            ["Module", "Col (Y)", "Row (Z)", "dY (px)", "dZ (px)",
+             "|shift| (px)", "dθ (°)"])
+        t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        t.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        t.setAlternatingRowColors(True)
+        t.verticalHeader().setVisible(False)
+        t.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        return t
+
+    def _refresh_panel_shifts_tab(self, result=None):
+        """Show/hide the "Panel Shifts" tab (and enable the Multi-panel card's
+        "Panel shifts…" button) for ``result`` (default: the fit on screen).
+        Present only when that result refined module shifts."""
+        if not hasattr(self, "_ps_tab"):
+            return
+        res = result if result is not None else (self._calib_result or self._result)
+        bot = self._bot_tabs
+        idx = bot.indexOf(self._ps_tab)
+        ok = self._fill_panel_shift_table(self._ps_table, self._ps_summary, res)
+        self._panel_shifts_btn.setEnabled(ok)
+        if not ok:
+            self._ps_table.setRowCount(0)
+            if idx >= 0:
+                bot.removeTab(idx)
+            return
         if idx < 0:
             bot.insertTab(bot.indexOf(self._log), self._ps_tab, "Panel Shifts")
+
+    def _show_panel_shifts_popup(self):
+        """Pop-up with the module shifts of the fit on screen."""
+        res = self._calib_result or self._result
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Panel shifts")
+        lay = QtWidgets.QVBoxLayout(dlg)
+        summ = QtWidgets.QLabel(""); summ.setWordWrap(True)
+        summ.setStyleSheet(f"color:{S.MUTED};font-size:11px")
+        table = self._new_panel_shift_table()
+        if not self._fill_panel_shift_table(table, summ, res):
+            summ.setText("No multi-panel fit on screen: run a calibration "
+                         "with the Multi-panel detector ticked.")
+        lay.addWidget(summ); lay.addWidget(table, 1)
+        close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        close.rejected.connect(dlg.reject); close.clicked.connect(dlg.reject)
+        lay.addWidget(close)
+        dlg.resize(680, 420)
+        dlg.exec_()
 
     def _update_panel_id_overlay(self, *_):
         """Draw (or clear) the module boundaries and ids over the image and,

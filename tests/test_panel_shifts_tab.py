@@ -58,3 +58,33 @@ def test_multipanel_card_expanded_after_restore(tab):
     assert not tab._pn_y.isHidden()
     apply_dict_to_widgets({"panel_grp": tab._panel_grp}, {"panel_grp": False})
     assert tab._pn_y.isHidden()
+
+
+def test_bottom_tabs_shrinkable_and_collapsible(tab):
+    tab.resize(1500, 900); tab.show()
+    from PyQt5 import QtWidgets
+    QtWidgets.QApplication.processEvents()
+    b = tab._bot_tabs
+    for i in range(b.count()):              # visit every page, as a user would
+        b.setCurrentIndex(i); QtWidgets.QApplication.processEvents()
+    assert b.minimumSizeHint().height() < 60
+    sp = tab._right_split
+    sp.setSizes([800, 60]); QtWidgets.QApplication.processEvents()
+    assert sp.sizes()[1] <= 70                       # not stuck at ~290
+    sp.setSizes([600, 300])
+    tab._toggle_bottom_tabs()
+    assert tab._bottom_is_collapsed() and tab._bot_toggle_btn.text() == "+"
+    tab._toggle_bottom_tabs()
+    assert not tab._bottom_is_collapsed() and sp.sizes()[1] > 150
+    assert tab._bot_toggle_btn.text() == "—"
+
+
+def test_panel_shifts_button_enabled_with_result(tab):
+    tab._refresh_panel_shifts_tab(SimpleNamespace(panel_layout=None))
+    assert not tab._panel_shifts_btn.isEnabled()
+    tab._refresh_panel_shifts_tab(_result())
+    assert tab._panel_shifts_btn.isEnabled()
+    t = tab._new_panel_shift_table()
+    from PyQt5 import QtWidgets
+    lbl = QtWidgets.QLabel()
+    assert tab._fill_panel_shift_table(t, lbl, _result()) and t.rowCount() == 4
