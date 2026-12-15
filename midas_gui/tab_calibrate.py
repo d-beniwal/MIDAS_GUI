@@ -699,10 +699,13 @@ class CalibrationTab(QtWidgets.QWidget):
         # ticking only this lets a known detector distortion be fixed as a
         # starting point while BC/Lsd still auto-seed.
         self._seed_en_dist = QtWidgets.QCheckBox("Distortion")
-        # Plain read-only text: how many coefficients the fit may move. The
-        # "Distortion" button owns the selection; this is not clickable.
-        self._seed_dist_btn = QtWidgets.QLabel("0/15")
-        self._seed_dist_btn.setAlignment(QtCore.Qt.AlignCenter)
+        # n/15 button: opens DistortionSeedDialog to see/edit the starting
+        # value of each coefficient and tick which ones seed the fit. Not
+        # gated by the Distortion seed tick (see _seed_gated) — accepting a
+        # non-empty selection ticks it.
+        self._seed_dist_btn = QtWidgets.QToolButton()
+        self._seed_dist_btn.setText("0/15")
+        self._seed_dist_btn.clicked.connect(self._edit_seed_distortion)
         self._seed_enables = (self._seed_en_bc, self._seed_en_lsd,
                               self._seed_en_tx, self._seed_en_ty, self._seed_en_tz,
                               self._seed_en_dist)
@@ -718,7 +721,7 @@ class CalibrationTab(QtWidgets.QWidget):
             (self._seed_en_tx, (self._seed_tx,)),
             (self._seed_en_ty, (self._seed_ty,)),
             (self._seed_en_tz, (self._seed_tz,)),
-            (self._seed_en_dist, (self._seed_dist_btn,)),
+            (self._seed_en_dist, ()),
         )
 
         for cb in self._seed_enables:
@@ -2751,9 +2754,11 @@ class CalibrationTab(QtWidgets.QWidget):
              if getattr(self, "_ref_dist", None) is not None
              and self._ref_dist.isChecked() else 0)
         self._seed_dist_btn.setText(f"{n}/15")
+        ns = len(self._seed_dist)
         self._seed_dist_btn.setToolTip(
-            f"{n} of 15 distortion coefficients selected for refinement — "
-            "click \"Distortion\" to choose which.")
+            f"{n} of 15 distortion coefficients selected for refinement "
+            f"(\"Distortion\" button); {ns} carry a starting value. "
+            "Click to view/edit the starting values and choose which seed the fit.")
         # _seed_dist has no widget of its own, so this is the one place its
         # size changes — and the summary line quotes that count.
         self._update_seed_summary()
