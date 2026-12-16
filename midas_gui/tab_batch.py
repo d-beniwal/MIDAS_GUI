@@ -1624,8 +1624,9 @@ class BatchTab(QtWidgets.QWidget):
         pf.row(("Bin type:", bt_row))
 
         self._e_bin = _fspin(0.5, 360.0, 1, 5.0, "°")
-        self._eta_min = _fspin(-180.0, 180.0, 1, -180.0, "°")
-        self._eta_max = _fspin(-180.0, 180.0, 1, 180.0, "°")
+        # ±225: a range may straddle the ±180 branch cut (e.g. 1-ID-E)
+        self._eta_min = _fspin(-225.0, 225.0, 1, -180.0, "°")
+        self._eta_max = _fspin(-225.0, 225.0, 1, 180.0, "°")
         for w in (self._eta_min, self._eta_max, self._e_bin):
             w.valueChanged.connect(self._refresh_detector_preview)
         self._azim_bins_dialog = _AzimuthalBinsDialog(
