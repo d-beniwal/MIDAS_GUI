@@ -35,7 +35,12 @@ _REFIT_MS = 1000         # how often content-derived minimums are re-checked
 # may grow to fit its content, but never past the cap share, so Results keeps
 # at least ~48 % however long a panel's rows are.
 _DEFAULT_FRAC = {DATA: 0.14, CONTROLS: 0.27}
+#
+# Data is different: its rows end in Browse / Add / Import buttons that must
+# never be pushed out of view, so its width is the content's width (up to a
+# sanity bound of ``_DATA_SANITY_FRAC``), not a share-capped one.
 _CAP_FRAC = {DATA: 0.22, CONTROLS: 0.30}
+_DATA_SANITY_FRAC = 0.45
 _MIN_TOTAL = 600         # ignore a splitter narrower than this (not laid out yet)
 # Remembered widths are stored as a share of the splitter width (portable
 # across screens/OSes).  "v2" drops the older absolute-pixel values, which
@@ -295,7 +300,19 @@ class PanelToggles(QtCore.QObject):
         w = self._split.width()
         return w if w >= _MIN_TOTAL else 0
 
+    def _width_cap(self, key: str) -> int:
+        """Largest width a panel may be asked to take. Controls: capped (its
+        rows can scroll). Data: its content width, so the Browse buttons at
+        the end of each row stay visible."""
+        total = self._total()
+        if key == DATA:
+            return int(_DATA_SANITY_FRAC * total) if total else 10 ** 6
+        return int(_CAP_FRAC[key] * total) if total else 10 ** 6
+
     def _auto_min(self, key: str) -> int:
+        if key == DATA:
+            return max(self._base_min[key],
+                       min(_content_width(self._panel(key)), self._width_cap(key)))
         cap = _MAX_AUTO_MIN
         total = self._total()
         if total:
@@ -349,7 +366,7 @@ class PanelToggles(QtCore.QObject):
                     frac = 0.0
                 if frac > 0:
                     w = max(self._auto_min(k), min(int(frac * total),
-                                                   int(_CAP_FRAC[k] * total)))
+                                                   self._width_cap(k)))
             sizes[r] += sizes[i] - w; sizes[i] = w
         self._split.setSizes(sizes)
 
