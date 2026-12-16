@@ -63,6 +63,22 @@ class _Reaper(QtCore.QObject):
             self._timer.stop()
 
 
+def is_gui_thread(thread) -> bool:
+    """True when ``thread`` wraps the application's main (GUI) thread.
+
+    PyQt hands out throw-away wrappers of the main thread's QThread (e.g.
+    from ``obj.thread()``). It is always "running", so it must never be
+    parked or interrupted/waited on: parking it never ends, and waiting on it
+    from the GUI thread prints "Thread tried to wait on itself"."""
+    try:
+        app = QtCore.QCoreApplication.instance()
+        if app is None or sip.isdeleted(thread):
+            return False
+        return sip.unwrapinstance(thread) == sip.unwrapinstance(app.thread())
+    except (RuntimeError, TypeError):
+        return False
+
+
 def _finished(thread) -> bool:
     """True when ``thread`` can no longer be running (or no longer exists)."""
     try:
@@ -83,7 +99,7 @@ def sweep() -> None:
 
 def live_threads() -> list:
     """Parked threads that are still running (for shutdown)."""
-    return [t for t in list(_PARKED) if not _finished(t)]
+    return [t for t in list(_PARKED) if not _finished(t) and not is_gui_thread(t)]
 
 
 def _qthread_del(self) -> None:
@@ -92,6 +108,8 @@ def _qthread_del(self) -> None:
             return                       # safe to destroy: nothing to do
     except RuntimeError:
         return
+    if is_gui_thread(self):
+        return                           # the main thread's wrapper: nothing to protect
     _PARKED.append(self)                 # resurrect; destroyed later, on the GUI thread
     if _reaper is not None:
         # May run on the worker thread: queue the timer start to the GUI thread.

@@ -124,3 +124,21 @@ def test_finished_thread_is_not_retained():
     del th
     assert ref() is None
     assert not any(isinstance(t, Quick) for t in tk._PARKED)
+
+
+def test_main_thread_wrapper_is_never_parked_or_waited_on():
+    """A throw-away wrapper of the GUI thread must not be parked (it is always
+    'running') and is recognised so shutdown skips it."""
+    import gc
+    from PyQt5 import QtCore, QtWidgets
+    from midas_gui import thread_keepalive as tk
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    tk.install()
+    before = len(tk._PARKED)
+    obj = QtCore.QObject()
+    th = obj.thread()
+    assert tk.is_gui_thread(th)
+    del th
+    gc.collect()
+    assert len(tk._PARKED) == before
+    assert not tk.is_gui_thread(QtCore.QThread())

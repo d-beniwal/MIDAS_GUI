@@ -1857,8 +1857,13 @@ class MainWindow(QtWidgets.QMainWindow):
         failure is silent until someone closes the GUI mid-run. Walking
         costs milliseconds and cannot go stale.
         """
-        threads = self._live_threads()
         from midas_gui import thread_keepalive
+        # Never the GUI thread itself (a wrapper of it can be reachable via
+        # some object's .thread()): interrupting/waiting on it prints
+        # "requestInterruption has no effect on the main thread" / "Thread
+        # tried to wait on itself".
+        threads = [t for t in self._live_threads()
+                   if not thread_keepalive.is_gui_thread(t)]
         threads += [t for t in thread_keepalive.live_threads()
                     if not any(t is x for x in threads)]   # parked: dropped while running
         for th in threads:                       # ask everyone to stop first
