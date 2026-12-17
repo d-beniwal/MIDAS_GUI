@@ -121,7 +121,13 @@ BUNDLED_PROFILES = {
     "S3IDC": {"devices": [
         _pva("eiger2", "dp_eiger_sn:"),
         _pva("Sim Detector", "midasSim:"),
-    ]},
+    ], "solve_cell": {"beamline": "S3IDC"}},
+    # APS HPCAT 16-BM-D: Pilatus3 X CdTe 1M writing one TIFF per frame, omega from the scan log
+    # (Solve Cell ingest profile ``midas_gui.solve_cell.beamline_profiles`` "16-BM-D"). No live PV
+    # known for this detector, so only the simulator is listed.
+    "16-BM-D": {"devices": [
+        _pva("Sim Detector", "midasSim:"),
+    ], "solve_cell": {"beamline": "16-BM-D"}},
 }
 
 

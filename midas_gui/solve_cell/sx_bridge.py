@@ -185,22 +185,28 @@ def load_panel_stack(ps: PanelScan, *, dtype=np.float32) -> Tuple[np.ndarray, np
     an info dict. Sentinel pixels (4294967295) are zeroed and, when persistent, masked -- as ingest.
 
     Memory: n_frames x rows x cols x 4 bytes (a 591-frame 514 x 1030 Eiger panel is 1.25 GB)."""
-    import h5py
-    from midas_defect.ingest import build_mask
+    from .accel import build_mask          # midas_defect's, with the per-pixel median on threads
+    from .frame_source import open_frames
     lo, hi = int(ps.first_idx), int(ps.last_idx) + 1
-    with h5py.File(ps.data_path, "r") as f:
-        d = f[ps.dataset]
+    with open_frames(ps.data_path, ps.dataset) as d:     # HDF5 dataset or TIFF series
         if d.ndim != 3:
             raise ValueError(f"panel {ps.panel_id}: {ps.dataset} has shape {d.shape}, expected 3-D")
         if hi > d.shape[0]:
             raise ValueError(f"panel {ps.panel_id}: omega window ends at {hi - 1}, file has {d.shape[0]} frames")
-        raw = d[lo:hi]
-    raw_shape = raw.shape[1:]
-    sent = raw == SENTINEL
-    persistent = sent.all(axis=0)
-    stack = raw.astype(dtype)
-    stack[sent] = 0.0
-    del raw
+        # Read and convert in frame chunks: the raw stack is never held whole next to its float
+        # copy (peak ~1.1x the float stack instead of ~2.3x), so more panels fit in RAM at once.
+        raw_shape = tuple(d.shape[1:])
+        stack = np.empty((hi - lo,) + raw_shape, dtype=dtype)
+        persistent = np.ones(raw_shape, dtype=bool)
+        step = 32
+        for a in range(lo, hi, step):
+            raw = np.asarray(d[a:min(a + step, hi)])
+            sent = raw == SENTINEL
+            persistent &= sent.all(axis=0)
+            blk = stack[a - lo:a - lo + raw.shape[0]]
+            blk[...] = raw
+            blk[sent] = 0.0
+            del raw, sent
     mres = build_mask(stack, low_count_threshold=ps.low_count_threshold, grow=ps.mask_grow)
     mask = np.asarray(mres.mask, bool) | persistent
     if ps.user_mask is not None:

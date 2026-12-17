@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 import warnings
 from pathlib import Path
 
@@ -444,7 +445,8 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
     callable is all this module -- Qt-free by design -- commits to.
     """
     import torch
-    from midas_defect.ingest import build_mask, choose_sectors, find_blobs_3d, live_frames
+    from midas_defect.ingest import find_blobs_3d, live_frames
+    from . import accel
     from midas_defect.geometry import Geometry, detector_angle_maps, pixel_to_qlab, qlab_to_qsample
 
     # Filled in below as each step completes; handed to on_step as a shallow
@@ -458,6 +460,15 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
     def _emit(name: str, **stats):
         if on_step is not None:
             on_step(name, {"preview": dict(preview), "stats": stats})
+
+    import time as _time
+    tick = [_time.perf_counter()]
+    step_s: dict = {}
+
+    def _lap(name):
+        now = _time.perf_counter()
+        step_s[name] = round(now - tick[0], 2)
+        tick[0] = now
 
     geom_cfg = cfg["geometry"]
     im_trans = _codes(geom_cfg)
@@ -477,7 +488,8 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
     idx_loaded = np.arange(n_frames_loaded)
     omega_window_mask = (idx_loaded >= ref_idx) & (idx_loaded <= last_idx)
     n_outside_omega_window = int((~omega_window_mask).sum())
-    frames_raw = frames_loaded[omega_window_mask]
+    # the window is contiguous: a slice is a view (boolean indexing copied the whole raw stack)
+    frames_raw = frames_loaded[ref_idx:last_idx + 1]
     n_frames_total = frames_raw.shape[0]
 
     print(f"[solve-cell] ingest: {n_frames_total}/{n_frames_loaded} frames in omega window "
@@ -490,6 +502,13 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
     is_sentinel = frames_raw == sentinel
     is_sentinel_persistent = is_sentinel.all(axis=0)
     frames[is_sentinel] = 0.0
+    # The raw stack is not needed past this point. When this stage loaded it itself
+    # (``release_frames``: ingest_pooled / a frames_loader), drop the last reference so its
+    # memory is free for the next steps -- and for a panel ingesting in parallel.
+    del frames_raw
+    if cfg.get("release_frames"):
+        cfg.pop("frames", None)
+        del frames_loaded
     frames = _apply_stack_corrections(frames, cfg.get("corrections", {}))
 
     per_frame = geom_cfg.get("omega_deg_per_frame")
@@ -509,9 +528,13 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
         "frac_of_median", LIVE_FRAMES_FRAC_DEFAULT))
     n_live = int(live_mask.sum())
     print(f"[solve-cell] live_frames: {n_live}/{n_frames_total} frames kept")
-    frames = frames[live_mask]
+    all_live = n_live == n_frames_total
+    if not all_live:                     # a boolean index copies the stack; skip it when nothing drops
+        frames = frames[live_mask]
     omega_deg = omega_deg_all[live_mask]
-    is_sentinel_persistent_live = is_sentinel[live_mask].all(axis=0) if n_live else is_sentinel_persistent
+    is_sentinel_persistent_live = (is_sentinel_persistent if all_live else
+                                   is_sentinel[live_mask].all(axis=0) if n_live else is_sentinel_persistent)
+    del is_sentinel
     # Maps a kept-stack position (what spots["frame"] and preview_idx index
     # into, after the omega-window + live_frames filtering above) back to its
     # ORIGINALLY loaded-stack frame index (what a GUI's DataLoaderPanel/
@@ -521,8 +544,11 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
     _emit("live_frames", n_live=n_live, n_frames=n_frames_total)
 
     mask_cfg = cfg.get("mask", {})
-    mres = build_mask(frames, low_count_threshold=mask_cfg.get(
-        "low_count_threshold", LOW_COUNT_THRESHOLD_DEFAULT), grow=mask_cfg.get("grow", MASK_GROW_DEFAULT))
+    blob_cfg = cfg.get("blobs", {})
+    max_workers = int(blob_cfg.get("max_workers", 1))
+    mres = accel.build_mask(frames, low_count_threshold=mask_cfg.get(
+        "low_count_threshold", LOW_COUNT_THRESHOLD_DEFAULT), grow=mask_cfg.get("grow", MASK_GROW_DEFAULT),
+        max_workers=max_workers)
     mask = mres.mask | is_sentinel_persistent_live
     user_mask = mask_cfg.get("user_mask")
     if user_mask is not None:
@@ -532,6 +558,7 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
                 f"mask.user_mask shape {user_mask.shape} does not match detector shape {mask.shape}")
         mask = mask | user_mask
     n_masked = int(mask.sum())
+    _lap("prepare_and_mask")
     print(f"[solve-cell] build_mask: {n_masked}/{mask.size} px masked "
           f"({100.0 * n_masked / mask.size:.3f}%)")
     preview["mask"] = np.array(mask)
@@ -553,7 +580,6 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
     tth_deg = _calib_map_to_raw(tth_deg, im_trans)
     az_deg = _calib_map_to_raw(az_deg, im_trans)
 
-    blob_cfg = cfg.get("blobs", {})
     threshold = blob_cfg.get("threshold", BLOB_THRESHOLD_DEFAULT)
     min_vol = blob_cfg.get("min_vol", BLOB_MIN_VOL_DEFAULT)
     min_frames = int(blob_cfg.get("min_frames", BLOB_MIN_FRAMES_DEFAULT))
@@ -565,7 +591,6 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
     # threads, not processes"). choose_sectors never forwards this down into
     # its own internal subtract_background calls, so no pool nests inside
     # another.
-    max_workers = int(blob_cfg.get("max_workers", 1))
     # max_workers is in MIDAS master's midas-defect (PR #76) but not in the
     # PyPI 0.9.x/0.10.0 wheels -- forward it only when supported, so a
     # PyPI install runs serially instead of raising TypeError.
@@ -582,11 +607,16 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
     # that away and reran subtract_background a 6th time "to match the
     # reference scripts verbatim"; that rerun is redundant, not a behavior
     # difference, so it's gone. See DECISIONS 2026-10-04 (ingest performance).
-    bg_choice = choose_sectors(frames, tth_deg, az_deg, mask, threshold=threshold, min_vol=min_vol,
-                               candidates=sector_candidates, **_mw(choose_sectors))
+    # accel.choose_sectors: same winner and stack (bit-identical on the CPU), with a GIL-free
+    # sort-based median so the frame threads scale, no comparison pass for a single candidate,
+    # and an optional CUDA/MPS path (``compute.device``) -- see accel.py.
+    bg_choice = accel.choose_sectors(frames, tth_deg, az_deg, mask, threshold=threshold, min_vol=min_vol,
+                                     candidates=sector_candidates, max_workers=max_workers)
+    _lap("background")
     print(f"[solve-cell] choose_sectors: n_sectors={bg_choice.n_sectors} "
           f"(candidates={sector_candidates})")
     sub = bg_choice.stack
+    sub_n_sectors = bg_choice.n_sectors
 
     preview_idx = int(cfg.get("preview_frame_index", 0))
     preview_idx = min(max(preview_idx, 0), len(sub) - 1) if len(sub) else 0
@@ -614,13 +644,23 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
         "background_subtracted_max_projection": np.asarray(sub.max(axis=0)) if len(sub) else None,
     })
     _emit("background", n_sectors=int(bg_choice.n_sectors))
+    # Only the subtracted stack is needed from here on: drop the float frame stack (and the
+    # background choice's reference) before blob finding, the memory peak of a panel.
+    frame_shape = frames.shape[1:]
+    del frames, bg_choice
 
-    spots, counts = find_blobs_3d(
+    # accel.find_blobs_3d: the backend's table and counts with ~half its peak memory (in place
+    # on `sub`, which nothing reads afterwards; volumes counted per frame chunk) -- the backend's
+    # own function for an untested midas-defect version.
+    spots, counts = accel.find_blobs_3d(
         sub, mask, threshold=threshold, min_vol=min_vol,
         split_ratio=blob_cfg.get("split_ratio", SPLIT_RATIO_DEFAULT),
         gap_bridge=blob_cfg.get("gap_bridge", GAP_BRIDGE_DEFAULT),
         core_frac=blob_cfg.get("core_frac", CORE_FRAC_DEFAULT),
-        return_counts=True, **_mw(find_blobs_3d))
+        return_counts=True, inplace=True, **_mw(find_blobs_3d))
+    n_sectors_used = int(sub_n_sectors)
+    del sub
+    _lap("blobs")
     print(f"[solve-cell] find_blobs_3d counts: {counts}")
     spots = spots[spots["n_frames"] >= min_frames].reset_index(drop=True)
     print(f"[solve-cell] {len(spots)} spots with n_frames>={min_frames}")
@@ -640,7 +680,7 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
         spots["loaded_frame_idx"] = kept_loaded_idx[spot_frame_round]
 
         # raw blob centroid -> calibration frame (see "Calibration image transform")
-        cols_c, rows_c = _map_index_points(cols, rows, frames.shape[1:], im_trans)
+        cols_c, rows_c = _map_index_points(cols, rows, frame_shape, im_trans)
         qlab = pixel_to_qlab(rows_c, cols_c, geom, device="cpu")
         omega_rad = torch.deg2rad(torch.as_tensor(spot_omega_deg, dtype=qlab.dtype))
         qsample = qlab_to_qsample(qlab, omega_rad, math.radians(wedge_deg)).detach().cpu().numpy()
@@ -665,11 +705,16 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
         "n_frames_loaded": n_frames_loaded, "n_outside_omega_window": n_outside_omega_window,
         "n_frames": n_frames_total, "n_live": n_live,
         "n_masked_px": n_masked, "n_masked_px_total": int(mask.size),
-        "n_sectors": int(bg_choice.n_sectors), "counts": counts, "n_spots": len(spots),
+        "n_sectors": n_sectors_used, "counts": counts, "n_spots": len(spots),
         "im_trans": im_trans, "warnings": list(ingest_warnings),
         "tx_deg": float(geom_cfg.get("tx", 0.0) or 0.0), "wedge_deg": wedge_deg,
         "omega_mapping": "per_frame" if per_frame is not None else "ref_step",
     }
+    _lap("spots_to_q")
+    if cfg.get("_load_s") is not None:
+        step_s = {"load": cfg["_load_s"], **step_s}
+    summary["seconds"] = step_s
+    print(f"[solve-cell] ingest timings (s): {step_s}")
 
     panel_dir = cfg.get("panel_dir")
     if panel_dir is not None:
@@ -680,6 +725,65 @@ def _stage_ingest(cfg: dict, on_step=None) -> dict:
         print(f"[solve-cell] wrote {panel_dir / 'spots_g.csv'}")
 
     return {"spots_df": spots, "summary": summary, "panel_dir": panel_dir, "preview": preview}
+
+
+def _panel_voxels(pcfg: dict) -> int:
+    """Voxels of one panel's omega window (frames x detector pixels), from its cfg, for the memory
+    estimate of parallel ingest; a loaded stack's own shape when it is already there."""
+    fr = pcfg.get("frames")
+    if fr is not None and hasattr(fr, "shape") and len(fr.shape) == 3:
+        return int(np.prod(fr.shape))
+    g = pcfg.get("geometry") or {}
+    n_pix = int(g.get("nrpixels_y", 2048) or 2048) * int(g.get("nrpixels_z", 2048) or 2048)
+    lo, hi = g.get("omega_ref_frame_idx", 0), g.get("omega_last_frame_idx")
+    n_fr = (int(hi) - int(lo) + 1) if hi is not None else 1440
+    return max(n_fr, 1) * n_pix
+
+
+def _picklable(obj) -> bool:
+    import pickle
+    try:
+        pickle.dumps(obj)
+        return True
+    except Exception:
+        return False
+
+
+def _ingest_one(pcfg: dict, panel_id, on_step=None) -> dict:
+    """One panel of :func:`_stage_ingest_pooled` (resolve the loader, ingest, tag panel_id)."""
+    if "frames_loader" in pcfg and "frames" not in pcfg:
+        import time as _time
+        loader = pcfg.pop("frames_loader")
+        print(f"[solve-cell] ingest_pooled: panel {panel_id} loading raw frames…")
+        t0 = _time.perf_counter()
+        pcfg["frames"] = loader()
+        pcfg["_load_s"] = round(_time.perf_counter() - t0, 2)
+        pcfg["release_frames"] = True      # ingest may drop the raw stack once converted
+    print(f"[solve-cell] ingest_pooled: panel {panel_id} ingest starting")
+
+    def _panel_on_step(name, payload, _pid=panel_id):
+        if on_step is not None:
+            on_step(name, {**payload, "panel_id": _pid})
+
+    result = dict(_stage_ingest(pcfg, on_step=_panel_on_step))
+    pcfg.clear()   # drop the resolved frame-stack reference ASAP, before the next panel loads
+    spots = result["spots_df"].copy()
+    spots.insert(0, "panel_id", panel_id)
+    result["spots_df"] = spots
+    print(f"[solve-cell] ingest_pooled: panel {panel_id} done, {len(spots)} spots")
+    return result
+
+
+def _ingest_panel_proc(pcfg: dict, panel_id, compute: dict):
+    """:func:`_ingest_one` in a worker process; returns (result, its log text)."""
+    import contextlib
+    import io
+    from . import accel
+    accel.configure({k: v for k, v in compute.items() if k in ("device", "workers", "panel_workers")})
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        result = _ingest_one(pcfg, panel_id)
+    return result, buf.getvalue()
 
 
 def _stage_ingest_pooled(cfg: dict, on_step=None) -> dict:
@@ -707,7 +811,9 @@ def _stage_ingest_pooled(cfg: dict, on_step=None) -> dict:
     and ``ingest_summary.json`` there, alongside each panel's own
     ``panel_dir`` outputs, which :func:`_stage_ingest` still writes itself).
 
-    Panels are processed ONE AT A TIME, and each panel's own resolved raw
+    Panels run several at a time when free RAM allows (``accel.panel_workers``; optional
+    ``cfg["panel_workers"]`` / ``compute.panel_workers`` fixes the count, 1 = the serial path
+    below). Within that bound, panels are processed ONE AT A TIME, and each panel's own resolved raw
     frame stack (``frames_loader()`` or an already-resolved ``frames``
     array) is dropped before the next panel starts. Holding every
     configured panel's full raw stack in memory at once would multiply the
@@ -728,28 +834,49 @@ def _stage_ingest_pooled(cfg: dict, on_step=None) -> dict:
     if not panels_cfg:
         raise ValueError("ingest_pooled: no panels given")
 
+    from . import accel
+
+    ids = [pcfg.pop("panel_id") for pcfg in panels_cfg]
+    # Panels are independent until the concatenation below, so several can ingest at once
+    # (threads: the heavy kernels release the GIL; file reads overlap computation). How many is
+    # bounded by free RAM (one panel's peak ~15 bytes per voxel, measured 2026-12-16: raw + float stack +
+    # subtracted stack + blob labels and temporaries) and by the cores -- see accel.panel_workers; ``compute.panel_workers``
+    # overrides. Each panel's own thread budget is divided among the panels running together.
+    n_par = accel.panel_workers(len(panels_cfg), max(_panel_voxels(p) for p in panels_cfg) * 15,
+                                cfg.get("panel_workers"))
+    if n_par > 1:
+        for pcfg in panels_cfg:
+            b = pcfg.setdefault("blobs", {})
+            b["max_workers"] = max(1, int(b.get("max_workers", 1)) // n_par)
+        print(f"[solve-cell] ingest_pooled: {n_par} panels at a time "
+              f"({panels_cfg[0]['blobs']['max_workers']} threads each)")
+
+    use_proc = (n_par > 1 and on_step is None and accel.settings().get("processes", True)
+                and all("frames" not in p and _picklable(p.get("frames_loader")) for p in panels_cfg))
+    results = None
+    if use_proc:
+        # Headless: each panel in its own process -- find_blobs_3d's labelling is GIL-bound, so
+        # threads overlap only part of it. Needs a picklable frames_loader (a GUI loader is a
+        # widget method: threads) and no on_step (live previews cannot cross processes).
+        # A panel's log is printed when it finishes.
+        def _done(_i, value):
+            sys.stdout.write(value[1])
+        out = accel.map_processes(_ingest_panel_proc, [(panels_cfg[k], ids[k], accel.settings())
+                                                       for k in range(len(panels_cfg))],
+                                  n=n_par, max_in_flight=n_par, on_result=_done)
+        if out is not None:
+            results = [r for r, _text in out]
+    if results is None and n_par <= 1:
+        results = [_ingest_one(panels_cfg[k], ids[k], on_step) for k in range(len(panels_cfg))]
+    elif results is None:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(n_par) as ex:
+            results = list(ex.map(lambda k: _ingest_one(panels_cfg[k], ids[k], on_step), range(len(panels_cfg))))
     per_panel: dict = {}
     combined_frames = []
-    for pcfg in panels_cfg:
-        panel_id = pcfg.pop("panel_id")
-        if "frames_loader" in pcfg and "frames" not in pcfg:
-            loader = pcfg.pop("frames_loader")
-            print(f"[solve-cell] ingest_pooled: panel {panel_id} loading raw frames…")
-            pcfg["frames"] = loader()
-        print(f"[solve-cell] ingest_pooled: panel {panel_id} ingest starting")
-
-        def _panel_on_step(name, payload, _pid=panel_id):
-            if on_step is not None:
-                on_step(name, {**payload, "panel_id": _pid})
-
-        result = dict(_stage_ingest(pcfg, on_step=_panel_on_step))
-        pcfg.clear()   # drop the resolved frame-stack reference ASAP, before the next panel loads
-        spots = result["spots_df"].copy()
-        spots.insert(0, "panel_id", panel_id)
-        result["spots_df"] = spots
+    for panel_id, result in zip(ids, results):          # configured order, whatever finished first
         per_panel[panel_id] = result
-        combined_frames.append(spots)
-        print(f"[solve-cell] ingest_pooled: panel {panel_id} done, {len(spots)} spots")
+        combined_frames.append(result["spots_df"])
 
     spots_df = pd.concat(combined_frames, ignore_index=True)
     spots_df["spot_id"] = np.arange(len(spots_df))
@@ -961,12 +1088,16 @@ def _reflection_fit_data(UB, hkl, g_2pi):
     }
 
 
-def refit_domain(hkl, g_2pi, sigma_g_2pi: float = None) -> dict:
+def refit_domain(hkl, g_2pi, sigma_g_2pi: float = None, classify: bool = True) -> dict:
     """Free-refine a UB from assigned reflections and classify the cell: the
     ``refine_result`` dict (cell, sigma, symmetry, UB + per-reflection residuals)
     for ``hkl`` (N, 3) integer indices against ``g_2pi`` (N, 3) sample-frame
     vectors. Shared by the Refine stage and by a re-filter that adds rescued
-    spots to an already-solved domain."""
+    spots to an already-solved domain.
+
+    ``classify=False`` skips the holohedry / conventional-cell search (``to_conventional`` takes
+    ~2 s per call) for an intermediate fit whose UB alone is used -- the symmetry keys are then
+    absent; refit the final assignment with ``classify=True``."""
     from midas_hkls.ub_refine import refine_ub_from_gvectors
     from midas_hkls.lattice_symmetry import holohedry_from_fit
     from midas_hkls.conventional import to_conventional
@@ -975,6 +1106,12 @@ def refit_domain(hkl, g_2pi, sigma_g_2pi: float = None) -> dict:
         sigma_g_2pi = SIGMA_G_DEFAULT
     g_1d, sigma_g_1d = _to_inverse_d(np.asarray(g_2pi, float), sigma_g_2pi)
     fit = refine_ub_from_gvectors(hkl, g_1d, sigma_g=sigma_g_1d)
+    if not classify:
+        result = {"n_reflections": int(fit.n_reflections), "cell": [float(v) for v in fit.cell],
+                  "cell_sigma": [float(v) for v in fit.cell_sigma], "rms_drlv": float(fit.rms_drlv),
+                  "determined": dict(fit.determined)}
+        result.update(_reflection_fit_data(fit.UB, hkl, np.asarray(g_2pi, float)))
+        return result
     holo = holohedry_from_fit(fit)
     # Matches the validated reference scripts' own call exactly
     # (to_conventional(fit.cell), not the fit-covariance-aware
@@ -1052,22 +1189,11 @@ def _random_rotation_search(B0: np.ndarray, g_work: np.ndarray, n: int,
     keep whichever puts the most ``g_work`` rows within ``tol`` of an integer
     hkl. Returns ``(best_n, best_UB)`` -- ``best_UB`` is ``None`` only when
     ``g_work`` has no rows at all."""
-    from scipy.spatial.transform import Rotation
-
-    best_n, best_UB = -1, None
-    done = 0
-    while done < n:
-        m = min(chunk, n - done)
-        rots = Rotation.random(m, random_state=rng).as_matrix()
-        UB = rots @ B0[None, :, :]
-        hkl_float = np.einsum('mij,gj->mgi', np.linalg.inv(UB), g_work)
-        resid = np.max(np.abs(hkl_float - np.round(hkl_float)), axis=2)
-        n_match = (resid < tol).sum(axis=1)
-        i = int(np.argmax(n_match))
-        if n_match[i] > best_n:
-            best_n, best_UB = int(n_match[i]), UB[i]
-        done += m
-    return best_n, best_UB
+    # accel.rotation_search: the same rotations drawn in the same order and chunking, no
+    # per-orientation 3x3 inverse (inv(R B0) = B0^-1 R^T), optional GPU -- ~5x faster on one
+    # CPU core with the same counts (was the dominant cost of every known-cell domain search).
+    from . import accel
+    return accel.rotation_search(B0, g_work, n, rng, tol, chunk)
 
 
 def _systematic_absence_diagnostics(hkl_int: np.ndarray, space_group: int) -> dict:
@@ -1163,18 +1289,13 @@ def _stage_index_known_cell(cfg: dict) -> dict:
 
     g_work = g_2pi / TWO_PI
     B0 = _bmatrix_from_cell(known_cell, two_pi=False)
-    best_n, best_UB = _random_rotation_search(B0, g_work, n_search, rng, tol, chunk)
-
-    # Null test: identical search against direction-scrambled g-vectors (same
-    # |g| per row, randomized direction) -- a real lattice match must clear
-    # what chance alone achieves against the same vector count/magnitudes.
-    g_norm = np.linalg.norm(g_work, axis=1)
-    null_best = np.empty(n_null_draws, dtype=int)
-    for i in range(n_null_draws):
-        directions = rng.normal(size=g_work.shape)
-        directions /= np.linalg.norm(directions, axis=1, keepdims=True)
-        g_scrambled = directions * g_norm[:, None]
-        null_best[i], _ = _random_rotation_search(B0, g_scrambled, n_search, rng, tol, chunk)
+    # Search + null test: identical search against direction-scrambled g-vectors (same |g| per
+    # row, randomized direction) -- a real lattice match must clear what chance alone achieves
+    # against the same vector count/magnitudes. accel.known_cell_search draws every random number
+    # in the order this loop used to (search rotations, then per null draw its directions and
+    # rotations) and runs the 1 + n_null_draws independent searches on CPU threads or the GPU.
+    from . import accel
+    best_n, best_UB, null_best = accel.known_cell_search(B0, g_work, n_search, rng, tol, chunk, n_null_draws)
     null_mean, null_std = float(null_best.mean()), float(null_best.std())
     z_score = (best_n - null_mean) / null_std if null_std > 0 else float("inf")
     diagnostics = {"best_n": best_n, "null_mean": null_mean, "null_std": null_std,

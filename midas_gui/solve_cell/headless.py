@@ -11,11 +11,21 @@ from ``SolveCellTab`` (``_snapshot_ingest``/``_panel_record``/``_write_sc_*``
 and the ``_on_*_done`` handlers in ``tab_solve_cell.py``) -- that file is
 deliberately NOT imported or refactored; keep the two in step by hand.
 
-Safe to run as several concurrent worker processes: it only writes its own
-``project_path`` (built under a private temp name in the same directory and
-renamed into place at the end, so a reader never sees a half-written file),
-passes ``max_workers=1`` to the pipeline unless the spec says otherwise, and
-keeps no module-level state. ``midas_gui.helpers`` (calibration parsing) is
+Speed (``solve_cell/accel.py``, spec key ``compute``): by default a run uses
+every core -- ingest threads, several panels at once in worker processes when
+free RAM allows, the strongest-N indexing trials in parallel processes, the
+known-cell orientation search on threads or a GPU (CUDA / Apple MPS). CPU
+results are identical to the serial code. To run several headless jobs side by
+side on one machine, give each ``"compute": {"workers": k, "processes": false}``
+(and ``blobs.max_workers``) so they do not oversubscribe the cores. A calling
+script must guard its entry point with ``if __name__ == "__main__":`` (worker
+processes are spawned); without it the run falls back to one process.
+:func:`run_full_headless` chains steps 1-5 and 6-8 and builds the cached
+viewer products on the side (see there).
+
+It only writes its own ``project_path`` (built under a private temp name in the
+same directory and renamed into place at the end, so a reader never sees a
+half-written file). ``midas_gui.helpers`` (calibration parsing) is
 imported lazily; it pulls in PyQt5 *modules* but never creates a
 QApplication, so this works on a display-less host as long as PyQt5 is
 installed. Pipeline ``print()`` output is captured (``log_tail`` in the
@@ -59,7 +69,7 @@ Spec (all paths absolute or relative to the CWD)::
       "live_frames": {"frac_of_median": 0.002},
       "blobs":  {"threshold": 15.0, "min_vol": 6, "min_frames": 2, "split_ratio": 3.0,
                  "gap_bridge": 21 (0 = off), "sector_candidates": [1,8,24,48,96],
-                 "max_workers": 1},
+                 "max_workers": null},           # ingest thread budget; null = compute.workers (all cores)
       "material_filter": {"enabled": true,
                           "materials": ["Diamond" | {Material fields...}],   # default Diamond
                           "n_mc": 200000, "rng_seed": 0},
@@ -74,10 +84,22 @@ Spec (all paths absolute or relative to the CWD)::
                                "min_abs_deg": null}},   # gated per-panel offsets; null = half the omega step
       "index": {"method": "ab_initio" | "known_cell",
                 "max_domains": 1,                # >1: index again on the leftover pool (more grains)
+                "strongest_n": null,             # search the N most intense spots, then claim all; a list
+                                                 # [500, 300, 200] tries each and keeps the biggest claim
+                                                 # (multi-grain samples; see _index_once_strongest)
+                "claim_ang_tol_deg": null,       # angular claim gate (deg); "auto" = 1.5 x median omega
+                                                 # sigma of the strongest spots, >= 0.3
+                "later_domains": "ab_initio",    # or "same_lattice": domains 2+ = known-cell search
+                                                 # (P1) with domain 1's refined cell
                 "sigma_g": 0.005, "min_reflections": 20, "tol": 0.15,
                 "known_cell": {"cell": [a,b,c,alpha,beta,gamma], "space_group": 1,
                                "tol": 0.15, "n_search": 200000, "min_accept": 20}},
-      "torch_threads": null
+      "torch_threads": null,
+      "compute": {"device": "auto" | "cpu" | "cuda" | "mps",   # GPU for the orientation search (and, on
+                                                               # CUDA, the background); auto = best present
+                  "workers": null,               # CPU threads (null = every core)
+                  "panel_workers": null,         # panels at once (null = as many as fit in free RAM)
+                  "processes": true}             # worker processes (panels, indexing trials, steps 6-8)
     }
 
 Per-panel keys override the top-level ones; ``omega`` merges key by key.
@@ -102,6 +124,7 @@ still written, like the GUI would on an unsuccessful ab-initio run).
 from __future__ import annotations
 
 import contextlib
+import functools
 import io
 import json
 import os
@@ -116,6 +139,7 @@ import numpy as np
 
 from . import pipeline as solve_pipeline
 from . import omega_map
+from . import frame_source, beamline_profiles
 
 DEFAULT_DATASET = "entry/data/data"
 _PREVIEW_ARRAYS = ("mask", "background_subtracted", "background_subtracted_max_projection")
@@ -130,6 +154,19 @@ _KS_KEYS = ("a", "b", "c", "alpha", "beta", "gamma", "sg", "n_search", "tol", "m
 
 class SpecError(ValueError):
     """The spec is missing/inconsistent (reported as status='error')."""
+
+
+def _expand_beamline(spec: dict, result: dict) -> dict:
+    """Beamline-level spec -> generic spec (``beamline_profiles``); records the profile used."""
+    try:
+        out = beamline_profiles.expand_spec(spec)
+    except (ValueError, FileNotFoundError) as exc:
+        raise SpecError(f"beamline profile: {exc}") from None
+    result["beamline"] = out.get("beamline") or beamline_profiles.DEFAULT_PROFILE
+    if out.get("beamline_info"):
+        result["beamline_info"] = out["beamline_info"]
+        result["warnings"] += list(out["beamline_info"].get("warnings") or [])
+    return out
 
 
 def _panel_specs(spec: dict) -> list:
@@ -304,6 +341,8 @@ def _calib_wedge(calib_record: dict) -> float:
 def _scan_times(path) -> tuple:
     """(first, last) frame time (Unix s) from the areaDetector timestamps, or (None, None)."""
     import h5py
+    if frame_source.is_tiff_path(path):
+        return None, None
     try:
         with h5py.File(str(path), "r") as f:
             if omega_map.TS_SEC_FIELD in f and omega_map.TS_NSEC_FIELD in f:
@@ -509,17 +548,16 @@ def _material_state(spec_mf: dict) -> dict:
 # ═════════════════════════════════════════════════════════════════════════════
 
 def _h5_shape(path: str, dataset: str) -> tuple:
-    import h5py
-    with h5py.File(str(path), "r") as f:
-        if dataset not in f:
-            raise SpecError(f"dataset {dataset!r} not found in {path}")
-        return tuple(f[dataset].shape)
+    """Frame-stack shape of an HDF5 dataset or a TIFF series (``frame_source``)."""
+    try:
+        return frame_source.frames_shape(path, dataset)
+    except (KeyError, ValueError, FileNotFoundError) as exc:
+        raise SpecError(str(exc)) from None
 
 
 def _load_frames(path: str, dataset: str, lo: int, hi: int) -> np.ndarray:
-    import h5py
-    with h5py.File(str(path), "r") as f:
-        return np.asarray(f[dataset][lo:hi])        # raw dtype: the sentinel test needs it
+    with frame_source.open_frames(path, dataset) as src:
+        return np.asarray(src[lo:hi])        # raw dtype: the sentinel test needs it
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -528,18 +566,21 @@ def _load_frames(path: str, dataset: str, lo: int, hi: int) -> np.ndarray:
 
 class _LogCapture(io.TextIOBase):
     def __init__(self, sink: list, forward: Optional[Callable[[str], None]]):
+        import threading
         self._sink, self._fwd, self._buf = sink, forward, ""
+        self._lock = threading.RLock()       # panels / trials print from worker threads
 
     def write(self, s):
-        self._buf += s
-        while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
-            self._sink.append(line)
-            if self._fwd:
-                try:
-                    self._fwd(line)
-                except Exception:
-                    pass
+        with self._lock:
+            self._buf += s
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                self._sink.append(line)
+                if self._fwd:
+                    try:
+                        self._fwd(line)
+                    except Exception:
+                        pass
         return len(s)
 
     def flush(self):
@@ -695,16 +736,17 @@ def run_tune_headless(spec: dict, log: Optional[Callable[[str], None]] = None) -
 
 def _run_tune(spec: dict, result: dict) -> None:
     from .tuning import format_report
+    spec = _expand_beamline(spec, result)
     panels = _panel_specs(spec)
     tune = dict(spec.get("tune") or {})
     want = {int(i) for i in tune["panels"]} if tune.get("panels") else None
     mask_cfg = dict(spec.get("mask") or {})
     live_cfg = dict(spec.get("live_frames") or {})
     blobs_cfg = dict(spec.get("blobs") or {})
-    blobs_cfg.setdefault("max_workers", 1)
     if spec.get("torch_threads"):
         import torch
         torch.set_num_threads(int(spec["torch_threads"]))
+    _configure_compute(spec, blobs_cfg)
     panels = [p for p in panels if want is None or p["panel_id"] in want]
     if not panels:
         raise SpecError("tune.panels matches no panel")
@@ -743,7 +785,20 @@ def suggestion_to_spec(suggestion: dict) -> dict:
     return out
 
 
+def _configure_compute(spec: dict, blobs_cfg: dict) -> None:
+    """Apply ``spec["compute"]`` (device / CPU threads / panel workers, see ``accel``) and default
+    the ingest thread budget to it (``blobs.max_workers``; it used to default to 1 = serial)."""
+    from . import accel
+    try:
+        accel.configure(spec.get("compute"))
+    except ValueError as exc:
+        raise SpecError(str(exc)) from None
+    blobs_cfg.setdefault("max_workers", accel.cpu_workers())
+    print(f"[solve-cell] headless: {accel.describe()}")
+
+
 def _run(spec: dict, result: dict, project) -> None:
+    spec = _expand_beamline(spec, result)
     import pandas as pd
 
     ppath = spec.get("project_path")
@@ -758,7 +813,6 @@ def _run(spec: dict, result: dict, project) -> None:
     mask_cfg = dict(spec.get("mask") or {})
     live_cfg = dict(spec.get("live_frames") or {})
     blobs_cfg = dict(spec.get("blobs") or {})
-    blobs_cfg.setdefault("max_workers", 1)
     index_cfg = dict(spec.get("index") or {})
     index_cfg["method"] = {"ab_initio": "ab_initio", "known_cell": "known_cell"}.get(
         index_cfg.get("method", "ab_initio"))
@@ -775,6 +829,10 @@ def _run(spec: dict, result: dict, project) -> None:
     if spec.get("torch_threads"):
         import torch
         torch.set_num_threads(int(spec["torch_threads"]))
+    _configure_compute(spec, blobs_cfg)
+    if index_cfg.get("strongest_n") and isinstance(index_cfg["strongest_n"], (list, tuple)):
+        from . import accel        # side task: start the trial workers while ingest runs
+        accel.warm_process_pool(min(len(index_cfg["strongest_n"]), accel.cpu_workers()))
 
     timings = result["timings"]
     pooled = len(panels) > 1
@@ -835,7 +893,11 @@ def _run(spec: dict, result: dict, project) -> None:
         else:
             pcfgs = []
             for pid, cfg in panel_cfgs:
-                _attach_frames(cfg)
+                # lazy: ingest_pooled resolves one panel's stack at a time and drops it before the
+                # next (a 16-BM-D scan is cut into segments that together would not fit in memory)
+                path, dataset, lo, hi = cfg.pop("_load")
+                # a partial of a module function (not a lambda) so a worker process can run it
+                cfg["frames_loader"] = functools.partial(_load_frames, path, dataset, lo, hi)
                 cfg["panel_id"] = pid
                 pcfgs.append(cfg)
             ing = solve_pipeline.run_stage(
@@ -974,6 +1036,9 @@ def _run(spec: dict, result: dict, project) -> None:
         g_all = candidate[["qsample_x", "qsample_y", "qsample_z"]].to_numpy()
         has_panel_col = "panel_id" in candidate.columns
         max_domains = max(int(index_cfg.get("max_domains", 1)), 1)
+        if index_cfg.get("claim_ang_tol_deg") == "auto":
+            index_cfg = {**index_cfg, "claim_ang_tol_deg": _auto_claim_deg(candidate, panel_info, index_cfg)}
+            result["claim_ang_tol_deg"] = index_cfg["claim_ang_tol_deg"]
         found, first_error = _index_domains(candidate, index_cfg, sigma_g, fields, pooled_dir, max_domains)
         timings["index"] = round(time.time() - t0, 3)
         domains_meta, domain_arrays = [], []
@@ -1053,6 +1118,14 @@ def _index_once(cand_df, index_cfg: dict, sigma_g: float, fields: dict, pooled_d
     g = cand_df[["qsample_x", "qsample_y", "qsample_z"]].to_numpy()
     out = {"r": None, "mask": np.zeros(len(cand_df), bool), "method": None, "error": None,
            "ab_status": "—"}
+    n_strong = index_cfg.get("strongest_n")
+    if n_strong and "integrated" in cand_df:
+        ns = [int(v) for v in (n_strong if isinstance(n_strong, (list, tuple)) else [n_strong])]
+        if index_cfg["method"] == "known_cell":
+            ns = [max(ns)]                       # a known cell is found in a mixture; one subset suffices
+        ns = [v for v in ns if len(cand_df) > v]
+        if ns:
+            return _index_once_strongest_best(cand_df, index_cfg, sigma_g, fields, pooled_dir, round_k, ns)
     if index_cfg["method"] == "ab_initio":
         acfg = {"candidate_df": cand_df, "sigma_g": sigma_g,
                 "min_reflections": int(index_cfg.get("min_reflections", solve_pipeline.MIN_REFLECTIONS_DEFAULT)),
@@ -1099,6 +1172,132 @@ def _index_once(cand_df, index_cfg: dict, sigma_g: float, fields: dict, pooled_d
     return out
 
 
+def _index_once_strongest_best(cand_df, index_cfg: dict, sigma_g: float, fields: dict, pooled_dir,
+                               round_k: int, ns: list) -> dict:
+    """:func:`_index_once_strongest` for each subset size in ``ns``; keeps the smallest-volume lattice
+    among those claiming at least 90 % of the largest claim (a supercell claims as much as its cell). Grain sizes differ between samples, so the subset
+    that isolates one lattice does too (16-BM-D ruby aggregate: strongest 150-200 give the rhombohedral
+    reduced cell, strongest 500 a junk one; LaB6 cluster: 250-500 work)."""
+    trials = _strongest_trials(cand_df, index_cfg, sigma_g, fields, pooled_dir, round_k, ns)
+    for e in trials:
+        if e["r"] is not None:
+            c = np.asarray(e["r"]["cell"], float)
+            ca, cb, cg = np.cos(np.radians(c[3:]))
+            e["_vol"] = float(c[0] * c[1] * c[2] * np.sqrt(max(1 - ca * ca - cb * cb - cg * cg + 2 * ca * cb * cg, 0)))
+    ok = [e for e in trials if e["r"] is not None]
+    if not ok:
+        return trials[0]
+    # A supercell of the true lattice claims the same spots (plus a few false ones), so the biggest
+    # claim alone favours supercells: keep the smallest cell among those within 10% of the best claim.
+    top = max(int(e["mask"].sum()) for e in ok)
+    best = min((e for e in ok if e["mask"].sum() >= 0.9 * top), key=lambda e: (round(e["_vol"], 1), -int(e["mask"].sum())))
+    if len(ns) > 1:
+        desc = ", ".join(f"N={e['strongest_n']}: {int(e['mask'].sum())} spots, V={e['_vol']:.1f}" for e in ok)
+        print(f"[solve-cell] headless: strongest-N trials [{desc}] -> kept N={best['strongest_n']}")
+        best["ab_status"] += f"; smallest cell within 10% of the best claim among strongest-N {ns}"
+    for e in trials:
+        e.pop("_vol", None)
+    return best
+
+
+def _strongest_trial_worker(cand_df, index_cfg, sigma_g, fields, pooled_dir, round_k, n):
+    """One strongest-N trial in a worker process; returns (result, its log text)."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        e = _index_once_strongest(cand_df, index_cfg, sigma_g, fields, pooled_dir, round_k, n)
+    return e, buf.getvalue()
+
+
+def _strongest_trials(cand_df, index_cfg: dict, sigma_g: float, fields: dict, pooled_dir,
+                      round_k: int, ns: list) -> list:
+    """:func:`_index_once_strongest` for every N of ``ns``, in order.
+
+    The trials are independent and their ab-initio search is GIL-bound Python, so with several
+    N they run in parallel worker processes (``accel.map_processes``; ``compute.processes: false``
+    or one core = serial). Each trial's log is printed afterwards in ``ns`` order, so the log reads
+    as the serial run's. Only the last trial gets ``pooled_dir``, so the files left there are the
+    ones the serial loop left (each trial overwrote the previous one's)."""
+    from . import accel
+    if len(ns) > 1:
+        args = [(cand_df, index_cfg, sigma_g, fields, pooled_dir if i == len(ns) - 1 else None, round_k, n)
+                for i, n in enumerate(ns)]
+        out = accel.map_processes(_strongest_trial_worker, args)
+        if out is not None:
+            trials = []
+            for e, text in out:
+                sys.stdout.write(text)
+                trials.append(e)
+            return trials
+    return [_index_once_strongest(cand_df, index_cfg, sigma_g, fields, pooled_dir, round_k, n) for n in ns]
+
+
+def _index_once_strongest(cand_df, index_cfg: dict, sigma_g: float, fields: dict, pooled_dir,
+                          round_k: int, n_strong: int) -> dict:
+    """Ab-initio on the ``n_strong`` most intense spots of ``cand_df``, then claim ALL of ``cand_df``.
+
+    With several grains pooled (a polycrystalline cluster, a multi-domain crystal) each lattice owns
+    only a few % of the spots and the ab-initio search returns a meaningless small cell; the strongest
+    spots come mostly from the largest grain, whose lattice then stands out (16-BM-D LaB6 cluster:
+    all 6326 spots -> 0.96 A triclinic junk; strongest 250/500 -> a = 4.157 A cubic, 75 % of the subset).
+    No cell or symmetry is supplied: the lattice is still found ab initio. The refined lattice then
+    claims every candidate spot (fractional hkl within ``tol`` AND ``claim_ang_tol_deg``, default
+    0.3 deg) with a refit, as the multi-domain re-claim does."""
+    order = np.argsort(-cand_df["integrated"].to_numpy(float), kind="stable")
+    sub_rows = np.sort(order[:n_strong])
+    sub = cand_df.iloc[sub_rows]
+    print(f"[solve-cell] headless: {index_cfg['method']} on the {len(sub)} strongest of {len(cand_df)} candidate spots")
+    e = _index_once(sub, {**index_cfg, "strongest_n": None}, sigma_g, fields, pooled_dir, round_k)
+    e["strongest_n"] = int(n_strong)
+    n = len(cand_df)
+    if e.get("ab_arrays") is not None:                       # subset arrays -> full candidate rows
+        arr = dict(e["ab_arrays"])
+        hk = arr.get("hkl")
+        if hk is not None and len(hk) == len(sub):           # per-candidate hkl: spread to full rows
+            full = np.zeros((n, 3), dtype=np.asarray(hk).dtype)
+            full[sub_rows] = np.asarray(hk)
+            arr["hkl"] = full
+        # otherwise hkl holds the indexed rows only, in candidate order; sub_rows is sorted, so that
+        # order is unchanged once indexed_mask is spread to the full candidate list
+        im = arr.get("indexed_mask")
+        if im is not None:
+            full = np.zeros(n, bool)
+            full[sub_rows] = np.asarray(im, bool)
+            arr["indexed_mask"] = full
+        e["ab_arrays"] = arr
+        e["ab_meta"] = {**e["ab_meta"], "strongest_n": int(n_strong), "n_candidates_total": int(n)}
+    if e["r"] is None:
+        e["mask"] = np.zeros(n, bool)
+        return e
+    g_all = cand_df[["qsample_x", "qsample_y", "qsample_z"]].to_numpy(float)
+    ang = float(index_cfg.get("claim_ang_tol_deg") or 0.3)
+    tol = float(index_cfg.get("tol") or 0.15)
+    mask, r2 = _reclaim(e["r"], g_all, np.ones(n, bool), ang, sigma_g, tol)
+    if r2 is not None:
+        e["r"] = r2
+    e["mask"] = np.asarray(mask, bool)
+    e["ab_status"] += f"; strongest {n_strong} of {n}, claimed {int(e['mask'].sum())} of all"
+    print(f"[solve-cell] headless: lattice from the strongest spots claims {int(e['mask'].sum())}/{n} spots")
+    return e
+
+
+def _auto_claim_deg(cand_df, panel_info: dict, index_cfg: dict) -> float:
+    """Angular claim gate from the spots themselves: 1.5 x the median omega width (sigma, degrees) of
+    the strongest spots, never below 0.3 deg. Mosaic grains need a wider gate than sharp ones (16-BM-D:
+    LaB6 cluster 0.035 deg -> 0.3; ruby aggregate 0.70 deg -> 1.05)."""
+    n = int(max(index_cfg.get("strongest_n") or [500])
+            if isinstance(index_cfg.get("strongest_n"), (list, tuple)) else index_cfg.get("strongest_n") or 500)
+    if "omega_width_frames" not in cand_df or "panel_id" not in cand_df or not len(cand_df):
+        return 0.3
+    s = cand_df.sort_values("integrated", ascending=False).head(n) if "integrated" in cand_df else cand_df
+    step = s["panel_id"].map(lambda pid: abs(float(panel_info.get(pid, {}).get("om", {}).get("step") or 0.0)))
+    w = (s["omega_width_frames"].astype(float) * step).to_numpy()
+    w = w[np.isfinite(w) & (w > 0)]
+    ang = max(0.3, 1.5 * float(np.median(w))) if len(w) else 0.3
+    print(f"[solve-cell] headless: claim gate auto = {ang:.3g} deg (median omega sigma of the "
+          f"{len(s)} strongest spots {float(np.median(w)) if len(w) else float('nan'):.3g} deg)")
+    return round(ang, 3)
+
+
 def _index_domains(cand_df, index_cfg: dict, sigma_g: float, fields: dict, pooled_dir,
                    max_domains: int) -> tuple:
     """Index up to ``max_domains`` domains, each on the spots no earlier domain claimed.
@@ -1116,36 +1315,160 @@ def _index_domains(cand_df, index_cfg: dict, sigma_g: float, fields: dict, poole
     ang = index_cfg.get("claim_ang_tol_deg", 0.3 if max_domains > 1 else None)
     cell_tol = index_cfg.get("cell_tol_frac", 0.01 if max_domains > 1 else None)
     known = ((index_cfg.get("known_cell") or {}).get("cell") if index_cfg["method"] == "known_cell" else None)
-    for k in range(max_domains):
+    round_cfg = index_cfg
+    n_rej, max_rej = 0, int(index_cfg.get("max_rejections") or 3)
+    for k in range(max_domains + max_rej):
+        if len(found) >= max_domains:
+            break
         if k and avail.sum() < floor:
             break
-        e = _index_once(cand_df[avail], index_cfg, sigma_g, fields, pooled_dir, round_k=k)
+        e = _index_once(cand_df[avail], round_cfg, sigma_g, fields, pooled_dir, round_k=k)
+        if round_cfg is not index_cfg and e["r"] is not None:
+            e["method"] = "known cell (domain 1's ab-initio lattice, P1)"
         if e["r"] is None:
             return found, (e if not found else None)
         full = np.zeros(len(cand_df), bool)
         full[np.flatnonzero(avail)[e["mask"]]] = True
         if ang is not None:
+            seed_r = e["r"]
             full, r2 = _reclaim(e["r"], g_all, avail, float(ang), sigma_g,
                                 float((index_cfg.get("known_cell") or {}).get("tol", 0.15)
                                       if index_cfg["method"] == "known_cell" else index_cfg.get("tol") or 0.15))
             if r2 is not None:
                 e["r"] = r2
+            if full.sum() < floor:
+                # a rough seed (loose-tolerance refit) misses the tight gate: claim at a looser gate,
+                # refit, then tighten again
+                tol_c = float(index_cfg.get("tol") or 0.15)
+                f_loose, r_loose = _reclaim(seed_r, g_all, avail, 3.0 * float(ang), sigma_g, tol_c)
+                if r_loose is not None and f_loose.sum() >= floor:
+                    f2, r3 = _reclaim(r_loose, g_all, avail, float(ang), sigma_g, tol_c)
+                    if r3 is not None and f2.sum() >= floor:
+                        print(f"[solve-cell] headless: domain {k + 1}: tight claim {int(full.sum())} -> "
+                              f"{int(f2.sum())} spots after a {3.0 * float(ang):.2g} deg pre-claim")
+                        full, e["r"] = f2, r3
+        if ang is not None and full.sum() >= floor and round_cfg["method"] == "ab_initio":
+            r_red = _reduce_supercell(e["r"], g_all, full, sigma_g)
+            if r_red is not None:
+                f_red, r_red2 = _reclaim(r_red, g_all, avail, float(ang), sigma_g,
+                                         float(index_cfg.get("tol") or 0.15))
+                if f_red.sum() >= floor:
+                    full, e["r"] = f_red, (r_red2 if r_red2 is not None else r_red)
         if full.sum() < floor:
             print(f"[solve-cell] headless: domain {k + 1} keeps only {int(full.sum())} spots after "
                   f"re-claiming -- stopping")
             break
         if known is not None and cell_tol is not None:
-            dev = max(abs(e["r"]["cell"][i] / float(known[i]) - 1.0) for i in range(3))
+            dev = _cell_dev(e["r"]["cell"], known)
             if dev > float(cell_tol):
+                # a fit across several grains: set its spots aside and look again (a few times)
+                n_rej += 1
+                avail &= ~full
                 print(f"[solve-cell] headless: domain {k + 1} rejected: refined cell deviates "
-                      f"{dev * 100:.2f}% from the known cell (> {float(cell_tol) * 100:.1f}%) -- stopping")
-                break
+                      f"{dev * 100:.2f}% from the known cell (> {float(cell_tol) * 100:.1f}%); "
+                      f"{int(full.sum())} spots set aside" + (" -- stopping" if n_rej >= max_rej else ""))
+                if n_rej >= max_rej:
+                    break
+                continue
+        n_rej = 0
         e["mask_full"] = full
         found.append(e)
         avail &= ~full
+        if (not k and index_cfg["method"] == "ab_initio"
+                and index_cfg.get("later_domains", "ab_initio") == "same_lattice"):
+            # blind multi-grain sample: the lattice found ab initio is searched for again in the
+            # leftover spots (P1, its own refined primitive cell -- no symmetry assumed), and a
+            # refined cell off by more than cell_tol_frac is rejected. Repeating the ab-initio search
+            # on the leftovers instead returns a different meaningless cell every round.
+            known = [float(v) for v in e["r"]["cell"]]
+            cell_tol = float(index_cfg.get("cell_tol_frac") or 0.01)
+            round_cfg = {**index_cfg, "method": "known_cell",
+                         "known_cell": {"cell": known, "space_group": 1,
+                                        "tol": float(index_cfg.get("tol") or 0.15)}}
+            print(f"[solve-cell] headless: later domains: known-cell search with domain 1's cell "
+                  f"{np.round(known, 4).tolist()}")
         print(f"[solve-cell] headless: domain {k + 1} claimed {int(full.sum())} spots, "
               f"{int(avail.sum())} left")
     return found, None
+
+
+def _cell_dev(cell, known) -> float:
+    """Largest relative edge difference of two cells, setting-independent: compares the sorted
+    edges of their Niggli-reduced forms (a P1 known-cell fit may come back in another basis)."""
+    try:
+        from midas_hkls.niggli import niggli_reduce
+        a = np.sort(np.asarray(niggli_reduce(cell).cell, float)[:3])
+        b = np.sort(np.asarray(niggli_reduce(known).cell, float)[:3])
+    except Exception:
+        a, b = np.sort(np.asarray(cell, float)[:3]), np.sort(np.asarray(known, float)[:3])
+    return float(np.max(np.abs(a / b - 1.0)))
+
+
+def _row_lattice_basis(H):
+    """Integer basis (3 rows, Hermite form) of the lattice spanned by integer rows ``H``; None if rank < 3."""
+    A = [[int(v) for v in r] for r in np.asarray(H) if any(r)]
+    basis = []
+    for c in range(3):
+        while True:
+            nz = [r for r in A if r[c] != 0]
+            if len(nz) <= 1:
+                break
+            nz.sort(key=lambda r: abs(r[c]))
+            p = nz[0]
+            for r in nz[1:]:
+                q = r[c] // p[c]
+                for j in range(3):
+                    r[j] -= q * p[j]
+            A = [r for r in A if any(r)]
+        nz = [r for r in A if r[c] != 0]
+        if not nz:
+            return None
+        basis.append(nz[0])
+        A = [r for r in A if r is not nz[0]]
+    return np.array(basis, int)
+
+
+def _reduce_supercell(r: dict, g_all, claimed, sigma_g: float, min_frac: float = 0.97) -> Optional[dict]:
+    """The true cell of a supercell solution, from the claimed indices themselves.
+
+    When the indexed cell is a supercell, the claimed integer hkl lie on a sublattice: some
+    v.h = 0 (mod n) holds for (nearly) all of them (n = 2, 3). Each such condition is applied
+    while >= ``min_frac`` of the claimed rows obey it; the obeying rows' lattice (Hermite basis B)
+    gives the smaller cell, UB' = UB B^T, refit on the re-expressed indices. None if no reduction.
+    16-BM-D cluster c3: ab initio on the strongest spots gave a 4x supercell (V 287 A^3) that claims
+    every spot of the 72 A^3 cubic lattice."""
+    UB = np.asarray(r["UB"], float)
+    g1 = np.asarray(g_all, float)[claimed] / (2.0 * np.pi)
+    if len(g1) < 20:
+        return None
+    H = np.rint(g1 @ np.linalg.inv(UB).T).astype(int)
+    vecs = [(n, np.array(v)) for n in (2, 3) for v in np.ndindex(n, n, n) if any(v)]
+    conds = [(n, v) for n, v in vecs if float(((H @ v) % n == 0).mean()) >= min_frac]
+    if not conds:
+        return None
+    keep = np.ones(len(H), bool)
+    for n, v in conds:                          # all sublattice conditions together
+        keep &= (H @ v) % n == 0
+    if keep.sum() < 20:
+        return None
+    B = _row_lattice_basis(H[keep])
+    if B is None or abs(round(np.linalg.det(B))) <= 1:
+        return None
+    C = np.rint(H[keep] @ np.linalg.inv(B)).astype(int)
+    # a short real-space basis for the reduced lattice (the Hermite basis is very oblique)
+    from midas_hkls.ab_initio import reduce_basis
+    A = np.linalg.inv(UB @ B.T).T                       # real-space basis vectors as columns
+    P = np.rint(np.linalg.solve(A, reduce_basis(A))).astype(int)
+    if abs(round(np.linalg.det(P))) == 1:
+        C = C @ P
+    try:
+        r2 = solve_pipeline.refit_domain(C, np.asarray(g_all, float)[claimed][keep], sigma_g)
+    except ValueError:
+        return None
+    print(f"[solve-cell] headless: supercell reduced by {abs(round(np.linalg.det(B)))}x "
+          f"({int(keep.sum())}/{len(H)} claimed hkl on the sublattice): cell "
+          f"{np.round(r2['cell'], 4).tolist()}")
+    return r2
 
 
 def _reclaim(r: dict, g_all, avail, ang_tol_deg: float, sigma_g: float, frac_tol: float,
@@ -1156,25 +1479,36 @@ def _reclaim(r: dict, g_all, avail, ang_tol_deg: float, sigma_g: float, frac_tol
     UB = np.asarray(r["UB"], float)
     g1 = g_all / (2.0 * np.pi)
     prev, res = None, None
+    last = None              # (hkl, g) of the fit ``res`` came from
+    # Intermediate fits only feed their UB to the next match: they skip the (slow) cell
+    # classification, and the fit that is returned is redone once with it -- same inputs, so the
+    # same result as classifying every round.
+
+    def _final(ok_out):
+        if res is None or last is None:
+            return ok_out, res
+        return ok_out, solve_pipeline.refit_domain(last[0], last[1], sigma_g)
+
     for _ in range(n_iter):
         ok, _k, hkl, _r = _match_multi([UB], g1, frac_tol, ang_tol_deg)
         ok &= avail
         if ok.sum() < 4:
-            return ok, res
+            return _final(ok)
         if prev is not None and np.array_equal(ok, prev):
             break
         try:
-            res_new = solve_pipeline.refit_domain(hkl[ok].astype(int), g_all[ok], sigma_g)
+            args = (hkl[ok].astype(int), g_all[ok])
+            res_new = solve_pipeline.refit_domain(*args, sigma_g, classify=False)
         except ValueError as exc:
             # e.g. the gated hkl are coplanar: the cell is not determined in every direction.
             # Keep the last claim that could be refit (or the seed's claim, with the seed result).
             print(f"[solve-cell] headless: re-claim refit failed ({str(exc).split(':')[0]}); "
                   "keeping the previous claim")
-            return (prev if prev is not None else ok), res
-        res = res_new
+            return _final(prev if prev is not None else ok)
+        res, last = res_new, args
         UB = np.asarray(res["UB"], float)
         prev = ok
-    return ok, res
+    return _final(ok)
 
 
 def _shift_spot_omega(df, offsets: dict, wedge_of: dict) -> None:

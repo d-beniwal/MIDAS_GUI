@@ -250,10 +250,91 @@ def panel_profile(stack, mask, geom, blobs: pd.DataFrame, *, background: str = "
                 return model, info
             except Exception as exc:          # fall back below
                 info["error"] = f"{type(exc).__name__}: {exc}"
-    model = ProfileModel(sigma_px=1.0, sf0=0.6, sf1=0.0, ext_f0=2.0, ext_f1=0.05, ext_p=3.0,
-                         margin=int(margin or 1), background=background)
+    model = _fixed_profile(background, margin)
     info.update({"source": "fixed", "ext_f0": 2.0, "ext_f1": 0.05, "ext_p": 3.0, "margin": int(model.margin)})
     return model, info
+
+
+def _fixed_profile(background: str, margin):
+    from midas_sx.integrate import ProfileModel
+    return ProfileModel(sigma_px=1.0, sf0=0.6, sf1=0.0, ext_f0=2.0, ext_f1=0.05, ext_p=3.0,
+                        margin=int(margin or 1), background=background)
+
+
+# The measured support model of a panel is a ~10-15 s least-squares fit per panel, and steps 6 and
+# 7 both build it from the same frames, mask and blobs (same background, the margin is applied
+# afterwards): it is kept here, keyed by everything it depends on, and step 7 reuses step 6's.
+_PROFILE_CACHE: "dict" = {}
+_PROFILE_CACHE_MAX = 64
+
+
+def _profile_key(ps: SB.PanelScan, blobs: pd.DataFrame, background: str) -> str:
+    import hashlib
+    import pickle
+    h = hashlib.sha1()
+    h.update(pickle.dumps(ps, protocol=4))
+    cols = [c for c in ("frame", "row", "col", "integrated", "domain") if c in blobs]
+    h.update(pd.util.hash_pandas_object(blobs[cols], index=False).to_numpy().tobytes())
+    h.update(str(background).encode())
+    return h.hexdigest()
+
+
+def _profile_from(stack, mask, geom, blobs, *, background: str, margin, base=None):
+    """``panel_profile(..., background, margin)``, reusing ``base`` = an earlier margin-free
+    ``(model, info)`` of the same panel when given. Returns ``(model, info, base)``."""
+    if base is None:
+        base = panel_profile(stack, mask, geom, blobs, background=background, margin=None)
+    model, info = base[0], dict(base[1])
+    if margin is not None:
+        if info.get("source") == "measured":
+            model = model.with_margin(int(margin))
+            info["margin"] = int(margin)
+        else:
+            model = _fixed_profile(background, margin)
+            info["margin"] = int(model.margin)
+    return model, info, base
+
+
+def _cache_profile(key: str, base) -> None:
+    if key is None or base is None:
+        return
+    _PROFILE_CACHE[key] = base
+    while len(_PROFILE_CACHE) > _PROFILE_CACHE_MAX:
+        _PROFILE_CACHE.pop(next(iter(_PROFILE_CACHE)))
+
+
+def _panel_raw_shape(ps: SB.PanelScan) -> tuple:
+    from .frame_source import frames_shape
+    return tuple(int(v) for v in frames_shape(ps.data_path, ps.dataset)[1:])
+
+
+def _run_panel_jobs(fn, jobs: list, panels: list, log) -> list:
+    """``[fn(*job) for job in jobs]``, several panels at once in worker processes when RAM allows
+    (each job holds one panel's float32 window stack: ~6 bytes per voxel at its peak; the profile fits and
+    predictions are GIL-bound Python, so threads would not overlap them). Each job returns a dict
+    with a ``log`` list, replayed through ``log`` as the job finishes."""
+    from . import accel
+    if not jobs:
+        return []
+    vox = max(int(p.last_idx - p.first_idx + 1) * int(np.prod(_panel_raw_shape(p))) for p in panels)
+    per = 6 * vox
+    n_par = accel.panel_workers(len(jobs), per)
+    _log(log, f"[structure] {n_par} panel(s) at a time ({accel.available_memory() / 2**30:.1f} GiB free, "
+              f"~{per / 2**30:.1f} GiB per panel)")
+
+    def _replay(_i, r):
+        for m in r.get("log", ()):
+            _log(log, m)
+    if n_par > 1:
+        out = accel.map_processes(fn, jobs, n=n_par, max_in_flight=n_par, on_result=_replay)
+        if out is not None:
+            return out
+    res = []
+    for job in jobs:
+        r = fn(*job)
+        _replay(0, r)
+        res.append(r)
+    return res
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -276,31 +357,26 @@ def run_recover(inputs: StructureInputs, cfg: Optional[RC.RecoverConfig] = None,
     U = {k: v.U for k, v in orient.items()}
     dom_col = _spot_domain_column(inputs)
     preds, decs, per_panel, profiles, pgeo = [], [], {}, {}, {}
+    # one job per panel (independent until the thresholds below), run in parallel when RAM allows
+    jobs, keys = [], []
     for ps in inputs.panels:
-        tp = time.time()
-        ok_lin, dev = SB.omega_is_linear(ps)
-        if not ok_lin:
-            per_panel[str(ps.panel_id)] = {"error": f"omega is not linear in the frame index (max {dev:.2f} step): dropped frames"}
-            _log(log, f"[recover] panel {ps.panel_id}: skipped, omega not linear ({dev:.2f} step)")
+        raw_shape = _panel_raw_shape(ps)
+        blobs = _panel_blobs_calib(inputs, ps, raw_shape, dom_col)
+        key = _profile_key(ps, blobs, "mean")
+        keys.append(key)
+        jobs.append((ps, inputs.lattice, inputs.space_group, U, blobs, cfg, _PROFILE_CACHE.get(key)))
+    for ps, key, r in zip(inputs.panels, keys, _run_panel_jobs(_recover_panel_job, jobs, inputs.panels, log)):
+        if r.get("skip"):
+            per_panel[str(ps.panel_id)] = {"error": r["skip"]}
             continue
-        stack, mask, sinfo = SB.load_panel_stack(ps)
-        geom, scan = SB.panel_geometry(ps), SB.panel_scan(ps)
-        pgeo[ps.panel_id] = (ps, geom, sinfo["raw_shape"])
-        blobs = _panel_blobs_calib(inputs, ps, sinfo["raw_shape"], dom_col)
-        prof, pinfo = panel_profile(stack, mask, geom, blobs)
-        profiles[str(ps.panel_id)] = pinfo
-        res = RC.recover_panel(stack, mask, geom, scan, inputs.lattice, inputs.space_group, U, blobs, prof,
-                               cfg=cfg, panel_id=ps.panel_id)
-        if len(res["predictions"]):
-            preds.append(res["predictions"])
-        if len(res["decoys"]):
-            decs.append(res["decoys"])
-        per_panel[str(ps.panel_id)] = {"n_predicted": int(len(res["predictions"])), "n_decoys": int(len(res["decoys"])),
-                                       "seconds": round(time.time() - tp, 1)}
-        _log(log, f"[recover] panel {ps.panel_id}: {len(res['predictions'])} predicted, "
-                  f"{int((res['predictions'].get('status', pd.Series(dtype=object)) == 'searched').sum())} searched, "
-                  f"{len(res['decoys'])} decoys, {time.time() - tp:.0f} s")
-        del stack, mask
+        _cache_profile(key, r["profile_base"])
+        pgeo[ps.panel_id] = (ps, SB.panel_geometry(ps), r["raw_shape"])
+        profiles[str(ps.panel_id)] = r["pinfo"]
+        if len(r["predictions"]):
+            preds.append(r["predictions"])
+        if len(r["decoys"]):
+            decs.append(r["decoys"])
+        per_panel[str(ps.panel_id)] = r["per_panel"]
     P = pd.concat(preds, ignore_index=True) if preds else pd.DataFrame()
     D = pd.concat(decs, ignore_index=True) if decs else pd.DataFrame(columns=["panel_id", "isig", "on_edge"])
     # thresholds: per panel when it has enough decoys, else from the decoys of every panel
@@ -327,7 +403,7 @@ def run_recover(inputs: StructureInputs, cfg: Optional[RC.RecoverConfig] = None,
     P = pd.concat(parts, ignore_index=True) if parts else P
     R = pd.concat(recs, ignore_index=True) if recs else pd.DataFrame()
     # refit each domain with its recovered and found-but-unclaimed spots (reference setting hkl)
-    refit = {}
+    refit, refit_jobs = {}, []
     S = inputs.spots
     g_all = S[["qsample_x", "qsample_y", "qsample_z"]].to_numpy(float)
     for lab, d in zip(_domain_labels(inputs), inputs.domains):
@@ -351,8 +427,15 @@ def run_recover(inputs: StructureInputs, cfg: Optional[RC.RecoverConfig] = None,
                 add_h = np.r_[add_h, fu[["h", "k", "l"]].to_numpy(int)]
                 add_g = np.r_[add_g, gi]
         if len(h_d) >= 6:
-            refit[lab] = RC.refit_with_recovered(h_d, g_d, add_h, add_g, inputs.sigma_g)
-            refit[lab]["n_added"] = int(len(add_h))
+            refit_jobs.append((lab, (h_d, g_d, add_h, add_g, inputs.sigma_g), int(len(add_h))))
+    # the domains' refits are independent (each ~2 cell classifications, GIL-bound): processes
+    from . import accel
+    out = accel.map_processes(RC.refit_with_recovered, [j[1] for j in refit_jobs]) if len(refit_jobs) > 1 else None
+    if out is None:
+        out = [RC.refit_with_recovered(*j[1]) for j in refit_jobs]
+    for (lab, _a, n_add), r in zip(refit_jobs, out):
+        refit[lab] = r
+        refit[lab]["n_added"] = n_add
     summary = RC.summarize(P)
     summary["threshold_by_panel"] = {k: v.get("threshold") for k, v in per_panel.items()}
     summary["threshold_all_panels"] = {"threshold": thr_all, **info_all}
@@ -366,6 +449,29 @@ def run_recover(inputs: StructureInputs, cfg: Optional[RC.RecoverConfig] = None,
     return {"predictions": P, "recovered_spots": R, "decoys": D, "summary": summary, "per_panel": per_panel,
             "refit": refit, "orientations": orient_rec, "orientation_errors": orient_err, "profiles": profiles,
             "config": asdict(cfg), "reference": reference}
+
+
+def _recover_panel_job(ps, lattice, space_group, U, blobs, cfg, profile_base) -> dict:
+    """Step 6 on one panel (a worker-process job of :func:`run_recover`)."""
+    tp = time.time()
+    msgs = []
+    ok_lin, dev = SB.omega_is_linear(ps)
+    if not ok_lin:
+        msgs.append(f"[recover] panel {ps.panel_id}: skipped, omega not linear ({dev:.2f} step)")
+        return {"skip": f"omega is not linear in the frame index (max {dev:.2f} step): dropped frames", "log": msgs}
+    stack, mask, sinfo = SB.load_panel_stack(ps)
+    geom, scan = SB.panel_geometry(ps), SB.panel_scan(ps)
+    prof, pinfo, base = _profile_from(stack, mask, geom, blobs, background="mean", margin=None, base=profile_base)
+    res = RC.recover_panel(stack, mask, geom, scan, lattice, space_group, U, blobs, prof,
+                           cfg=cfg, panel_id=ps.panel_id)
+    del stack, mask
+    msgs.append(f"[recover] panel {ps.panel_id}: {len(res['predictions'])} predicted, "
+                f"{int((res['predictions'].get('status', pd.Series(dtype=object)) == 'searched').sum())} searched, "
+                f"{len(res['decoys'])} decoys, {time.time() - tp:.0f} s")
+    return {"predictions": res["predictions"], "decoys": res["decoys"], "pinfo": pinfo, "profile_base": base,
+            "raw_shape": sinfo["raw_shape"], "log": msgs,
+            "per_panel": {"n_predicted": int(len(res["predictions"])), "n_decoys": int(len(res["decoys"])),
+                          "seconds": round(time.time() - tp, 1)}}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -435,13 +541,66 @@ def _targets_for_domain(lab, P_panel: pd.DataFrame, blobs: pd.DataFrame, cfg: In
     return T.drop_duplicates(subset=["frame", "row", "col"]).reset_index(drop=True)
 
 
+def _integrate_panel_job(ps, lat, sg, orient_U, blobs, P_panel, cfg, dac, planes, profile_base) -> dict:
+    """Step 7 on one panel (a worker-process job of :func:`run_integrate`)."""
+    from midas_sx.reduce import PolarizationModel, reduce_spots
+    tp = time.time()
+    ok_lin, dev = SB.omega_is_linear(ps)
+    if not ok_lin:
+        return {"skip": f"omega not linear ({dev:.2f} step)", "log": []}
+    stack, mask, sinfo = SB.load_panel_stack(ps)
+    geom, scan = SB.panel_geometry(ps), SB.panel_scan(ps)
+    prof, pinfo, base = _profile_from(stack, mask, geom, blobs, background=cfg.background, margin=cfg.margin,
+                                      base=profile_base)
+    # crowding neighbours: every blob, plus predictions of reflections no blob owns (another
+    # domain's weak spot still contaminates a shell); a target's own blob/prediction is excluded
+    # by reduce_spots only when the coordinates are identical, so predictions owned by a blob are left out
+    neigh = [blobs[["frame", "row", "col"]]]
+    if len(P_panel):
+        unowned = P_panel[~P_panel.status.isin(["found", "found_other", "found_unclaimed"])]
+        if cfg.targets == "observed":
+            rc = unowned[unowned.status == "recovered"]
+            neigh.append(pd.DataFrame({"frame": rc.frame_c, "row": rc.row_c, "col": rc.col_c}))
+            unowned = unowned[unowned.status != "recovered"]
+        neigh.append(unowned[["frame", "row", "col"]])
+    neigh = pd.concat(neigh, ignore_index=True).astype(float)
+    cpan, obs_out = {}, {p: [] for p in planes}
+    for lab, U in orient_U.items():
+        T = _targets_for_domain(lab, P_panel, blobs, cfg)
+        if not len(T):
+            continue
+        if cfg.targets == "predicted":
+            neigh_d = neigh
+        else:
+            neigh_d = pd.concat([neigh, T[["frame", "row", "col"]]], ignore_index=True).drop_duplicates()
+        for plane in planes:
+            pol = PolarizationModel(fraction=float(cfg.pol_fraction), plane_eta_deg=float(plane))
+            obs, rej, cnt = reduce_spots(T[["frame", "row", "col", "integrated"]], stack, geom, scan, lat, U, prof,
+                                         dac=dac, pol=pol, mask=mask, hkl_tol=cfg.hkl_tol, crowd_px=cfg.crowd_px,
+                                         min_tth_deg=cfg.min_tth_deg, max_factor_variation=cfg.max_factor_variation,
+                                         neighbours=neigh_d)
+            if plane == planes[0]:
+                cpan[lab] = cnt
+            if len(obs):
+                key = ["frame", "row", "col"]
+                obs = obs.merge(T[key + ["source"]], on=key, how="left")
+                obs["panel_id"] = ps.panel_id
+                obs["domain"] = lab
+                obs["run"] = f"{lab}|P{ps.panel_id}"
+                obs_out[plane].append(obs)
+    del stack, mask
+    n_obs = sum(c.get("kept", 0) for c in cpan.values())
+    msg = (f"[integrate] panel {ps.panel_id}: {n_obs} observations kept "
+           f"(profile {pinfo['source']}, margin {pinfo.get('margin')}), {time.time() - tp:.0f} s")
+    return {"obs": obs_out, "counts": cpan, "pinfo": pinfo, "profile_base": base, "log": [msg]}
+
+
 def run_integrate(inputs: StructureInputs, recover_result: Optional[dict] = None,
                   cfg: Optional[IntegrateConfig] = None, *, log: Optional[Callable[[str], None]] = None,
                   orientations=None) -> dict:
     """Stage 7. Returns ``{"obs", "merged" (per pol plane), "chosen_plane", "r_int", "runs", "counts",
     "profiles", "domain_tables": {label: merged}, ...}``."""
     SB.require_midas_sx()
-    from midas_sx.reduce import PolarizationModel, reduce_spots
     from midas_sx.workflow import merge_runs
     cfg = cfg or IntegrateConfig()
     t0 = time.time()
@@ -458,59 +617,24 @@ def run_integrate(inputs: StructureInputs, recover_result: Optional[dict] = None
     counts, profiles = {}, {}
     dac = _dac(cfg)
     lat, sg = inputs.lattice, inputs.space_group
+    # one job per panel, in parallel when RAM allows; the support model comes from step 6 when it
+    # was built from the same inputs (_PROFILE_CACHE)
+    jobs, keys = [], []
     for ps in inputs.panels:
-        tp = time.time()
-        ok_lin, dev = SB.omega_is_linear(ps)
-        if not ok_lin:
-            counts[str(ps.panel_id)] = {"error": f"omega not linear ({dev:.2f} step)"}
-            continue
-        stack, mask, sinfo = SB.load_panel_stack(ps)
-        geom, scan = SB.panel_geometry(ps), SB.panel_scan(ps)
-        blobs = _panel_blobs_calib(inputs, ps, sinfo["raw_shape"], dom_col)
-        prof, pinfo = panel_profile(stack, mask, geom, blobs, background=cfg.background, margin=cfg.margin)
-        profiles[str(ps.panel_id)] = pinfo
+        blobs = _panel_blobs_calib(inputs, ps, _panel_raw_shape(ps), dom_col)
         P_panel = P_all[P_all.panel_id == ps.panel_id] if len(P_all) else pd.DataFrame(columns=["domain", "status"])
-        # crowding neighbours: every blob, plus predictions of reflections no blob owns (another
-        # domain's weak spot still contaminates a shell); a target's own blob/prediction is excluded
-        # by reduce_spots only when the coordinates are identical, so predictions owned by a blob are left out
-        neigh = [blobs[["frame", "row", "col"]]]
-        if len(P_panel):
-            unowned = P_panel[~P_panel.status.isin(["found", "found_other", "found_unclaimed"])]
-            if cfg.targets == "observed":
-                rc = unowned[unowned.status == "recovered"]
-                neigh.append(pd.DataFrame({"frame": rc.frame_c, "row": rc.row_c, "col": rc.col_c}))
-                unowned = unowned[unowned.status != "recovered"]
-            neigh.append(unowned[["frame", "row", "col"]])
-        neigh = pd.concat(neigh, ignore_index=True).astype(float)
-        cpan = {}
-        for lab, U in orient_U.items():
-            T = _targets_for_domain(lab, P_panel, blobs, cfg)
-            if not len(T):
-                continue
-            if cfg.targets == "predicted":
-                neigh_d = neigh
-            else:
-                neigh_d = pd.concat([neigh, T[["frame", "row", "col"]]], ignore_index=True).drop_duplicates()
-            for plane in planes:
-                pol = PolarizationModel(fraction=float(cfg.pol_fraction), plane_eta_deg=float(plane))
-                obs, rej, cnt = reduce_spots(T[["frame", "row", "col", "integrated"]], stack, geom, scan, lat, U, prof,
-                                             dac=dac, pol=pol, mask=mask, hkl_tol=cfg.hkl_tol, crowd_px=cfg.crowd_px,
-                                             min_tth_deg=cfg.min_tth_deg, max_factor_variation=cfg.max_factor_variation,
-                                             neighbours=neigh_d)
-                if plane == planes[0]:
-                    cpan[lab] = cnt
-                if len(obs):
-                    key = ["frame", "row", "col"]
-                    obs = obs.merge(T[key + ["source"]], on=key, how="left")
-                    obs["panel_id"] = ps.panel_id
-                    obs["domain"] = lab
-                    obs["run"] = f"{lab}|P{ps.panel_id}"
-                    obs_parts[plane].append(obs)
-        counts[str(ps.panel_id)] = cpan
-        n_obs = sum(c.get("kept", 0) for c in cpan.values())
-        _log(log, f"[integrate] panel {ps.panel_id}: {n_obs} observations kept "
-                  f"(profile {pinfo['source']}, margin {pinfo.get('margin')}), {time.time() - tp:.0f} s")
-        del stack, mask
+        key = _profile_key(ps, blobs, cfg.background)
+        keys.append(key)
+        jobs.append((ps, lat, sg, orient_U, blobs, P_panel, cfg, dac, planes, _PROFILE_CACHE.get(key)))
+    for ps, key, r in zip(inputs.panels, keys, _run_panel_jobs(_integrate_panel_job, jobs, inputs.panels, log)):
+        if r.get("skip"):
+            counts[str(ps.panel_id)] = {"error": r["skip"]}
+            continue
+        _cache_profile(key, r["profile_base"])
+        profiles[str(ps.panel_id)] = r["pinfo"]
+        for plane in planes:
+            obs_parts[plane] += r["obs"][plane]
+        counts[str(ps.panel_id)] = r["counts"]
     out = {"config": {**asdict(cfg), "pol_plane": str(cfg.pol_plane)}, "counts": counts, "profiles": profiles,
            "by_plane": {}, "orientations": {k: np.asarray(v).tolist() for k, v in orient_U.items()}}
     for plane in planes:
@@ -630,11 +754,18 @@ def _refined_atoms(model, res) -> List[dict]:
     return out
 
 
+def _refine_fit_job(cr, mopts: dict, ropts: dict, hkl, f2, sig, domain):
+    """One midas-sx refinement (a worker-process job of :func:`run_refine`)."""
+    from midas_sx.refine import RefineModel, refine
+    model = RefineModel(cr, **mopts)
+    return model, refine(model, hkl, f2, sig, domain=domain, **ropts)
+
+
 def run_refine(crystal, tables: Dict[str, pd.DataFrame], cfg: Optional[RefineConfig] = None, *,
                log: Optional[Callable[[str], None]] = None) -> dict:
     """Stage 8 on merged tables (``{domain: merged DataFrame}``, columns h k l F2 sigF2 ...)."""
     SB.require_midas_sx()
-    from midas_sx.refine import RefineModel, perturbed_crystal, refine
+    from midas_sx.refine import perturbed_crystal
     cfg = cfg or RefineConfig()
     t0 = time.time()
     names = [k for k, v in tables.items() if v is not None and len(v)]
@@ -661,22 +792,28 @@ def run_refine(crystal, tables: Dict[str, pd.DataFrame], cfg: Optional[RefineCon
         mopts.update(refine_extinction=True, wavelength_A=float(cfg.wavelength_A))
     ropts = dict(outlier_sigma=cfg.outlier_sigma, gate_free=tuple(cfg.gate_free))
 
-    def _fit(cr, f2v=f2, sigv=sig, hk=hkl, dm=dom):
-        model = RefineModel(cr, **mopts)
-        res = refine(model, hk, f2v, sigv, domain=dm, **ropts)
-        return model, res
-
-    model, res = _fit(crystal)
+    # The main fit, the perturbed starts and the permutation nulls are independent once their random
+    # draws are made: draw them in the order the serial loop did (starts, then nulls -- same rng,
+    # same results), then run all the fits at once in worker processes (serially without them).
+    rng = np.random.default_rng(cfg.rng_seed)
+    start_crystals = [perturbed_crystal(crystal, rng, shift_A=cfg.start_shift_A) for _ in range(int(cfg.n_starts))]
+    perms = [rng.permutation(len(f2)) for _ in range(int(cfg.n_null))]
+    jobs = ([(crystal, mopts, ropts, hkl, f2, sig, dom)]
+            + [(cr, mopts, ropts, hkl, f2, sig, dom) for cr in start_crystals]
+            + [(crystal, mopts, ropts, hkl, f2[pm], sig[pm], dom) for pm in perms])
+    from . import accel
+    fits = accel.map_processes(_refine_fit_job, jobs) if len(jobs) > 1 else None
+    if fits is None:
+        fits = [_refine_fit_job(*j) for j in jobs]
+    model, res = fits[0]
     main = _result_record(res, model)
     main["atoms"] = _refined_atoms(model, res)
     main["rejected_hkl"] = T.iloc[np.asarray(res.rejected, int)][["h", "k", "l", "domain_label"]].to_dict(orient="records") if len(res.rejected) else []
     _log(log, f"[refine] start model: converged {res.converged} GooF {res.goof:.2f} R1 {res.R1 * 100:.2f} % "
               f"(n {res.n_obs}, par {res.n_par}, rejected {len(res.rejected)})")
-    rng = np.random.default_rng(cfg.rng_seed)
     starts = []
-    for i in range(int(cfg.n_starts)):
-        cr = perturbed_crystal(crystal, rng, shift_A=cfg.start_shift_A)
-        m_i, r_i = _fit(cr)
+    for i, cr in enumerate(start_crystals):
+        m_i, r_i = fits[1 + i]
         # res.x are shifts from EACH fit's own start model, so starts are compared on the refined
         # ABSOLUTE positions (a start that converges to the main point differs from it by ~0 Å)
         starts.append({"converged": bool(r_i.converged), "goof": float(r_i.goof), "R1": float(r_i.R1),
@@ -698,9 +835,8 @@ def run_refine(crystal, tables: Dict[str, pd.DataFrame], cfg: Optional[RefineCon
         spread = {"max_dev_A_by_atom": dict(zip(labels, D_end.max(axis=0).tolist())),
                   "max_start_offset_A_by_atom": dict(zip(labels, D_start.max(axis=0).tolist()))}
     null = []
-    for i in range(int(cfg.n_null)):
-        perm = rng.permutation(len(f2))
-        m_n, r_n = _fit(crystal, f2v=f2[perm], sigv=sig[perm])
+    for i in range(len(perms)):
+        m_n, r_n = fits[1 + len(start_crystals) + i]
         null.append({"converged": bool(r_n.converged), "goof": float(r_n.goof), "R1": float(r_n.R1)})
     verdict = []
     if not res.converged:
@@ -1019,7 +1155,8 @@ def run_structure_headless(spec: dict, log: Optional[Callable[[str], None]] = No
          "panels": [1, 2] | null,
          "steps": ["recover", "integrate", "refine"],
          "recover": {RecoverConfig fields}, "integrate": {IntegrateConfig fields}, "refine": {RefineConfig fields},
-         "output_dir": "dir" | null, "write_project": true}
+         "output_dir": "dir" | null, "write_project": true,
+         "compute": {"device", "workers", "panel_workers", "processes"} | null}   # see solve_cell.accel
 
     A step that is not run is read back from the project when a later step needs it."""
     from midas_gui import project
@@ -1027,6 +1164,9 @@ def run_structure_headless(spec: dict, log: Optional[Callable[[str], None]] = No
     t0 = time.time()
     out = {"status": "error", "error": None, "steps": {}, "files": {}}
     try:
+        if spec.get("compute") is not None:          # device / threads / processes (solve_cell.accel)
+            from . import accel
+            accel.configure(spec["compute"])
         ppath = spec["project_path"]
         rec = project.read_solve_cell(ppath)
         crystal = load_model(spec["model"])

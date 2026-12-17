@@ -331,11 +331,12 @@ def volume_from_product(prod: dict):
             GridSpec(tuple(g["origin"]), g["spacing"], tuple(g["shape"])))
 
 
-def build_volume_for_project(project_path, pitch: float = 0.06, progress=None, record=None) -> dict:
+def build_volume_for_project(project_path, pitch: float = 0.06, progress=None, record=None,
+                             write: bool = True) -> dict:
     """Headless: rebuild the reciprocal volume from the source files recorded in
-    the project's ingest and store it. Returns the product."""
-    import h5py
-    import hdf5plugin  # noqa: F401  (registers the compression filters)
+    the project's ingest and store it. Returns the product. ``write=False`` (with ``record``) only
+    computes it -- the project file is not touched (a side process of ``full_run``)."""
+    from .frame_source import open_frames
     from midas_gui import project
     from . import reciprocal_volume as rv
     record = record or project.read_solve_cell(project_path)
@@ -347,8 +348,8 @@ def build_volume_for_project(project_path, pitch: float = 0.06, progress=None, r
         for key, prec in meta["panels"].items():
             pid = int(key)
             ld = prec["state"]["loader"]
-            f = h5py.File(ld["path"], "r"); files.append(f)
-            d = f[ld["dataset"].split()[0]]
+            f = open_frames(ld["path"], ld["dataset"]); files.append(f)    # HDF5 or TIFF series
+            d = f
             mask = (record["ingest"]["panels"].get(f"panel_{pid:02d}") or {}).get("mask")
             sources.append({"snap": snaps[pid], "frames": (lambda a, b, _d=d: _d[a:b]),
                             "mask": mask, "n_frames": int(d.shape[0])})
@@ -358,15 +359,15 @@ def build_volume_for_project(project_path, pitch: float = 0.06, progress=None, r
             f.close()
     vol, spec = rv.crop_to_coverage(vol, spec)
     prod = volume_product(vol, spec, meta)
-    project.write_solve_cell_viz(project_path, "reciprocal_volume", meta=prod["meta"], arrays=prod["arrays"])
+    if write:
+        project.write_solve_cell_viz(project_path, "reciprocal_volume", meta=prod["meta"], arrays=prod["arrays"])
     return prod
 
 
-def build_shoeboxes_for_project(project_path, record=None, progress=None, **kw) -> dict:
+def build_shoeboxes_for_project(project_path, record=None, progress=None, write: bool = True, **kw) -> dict:
     """Headless: cut the per-spot shoebox cache from the project's source files
     and store it as the ``spot_shoeboxes`` product."""
-    import h5py
-    import hdf5plugin  # noqa: F401
+    from .frame_source import open_frames
     from midas_gui import project
     from . import shoeboxes as sb
     record = record or project.read_solve_cell(project_path)
@@ -376,8 +377,8 @@ def build_shoeboxes_for_project(project_path, record=None, progress=None, **kw) 
     try:
         for key, prec in meta["panels"].items():
             ld = prec["state"]["loader"]
-            f = h5py.File(ld["path"], "r"); files.append(f)
-            d = f[ld["dataset"].split()[0]]
+            f = open_frames(ld["path"], ld["dataset"]); files.append(f)    # HDF5 or TIFF series
+            d = f
             panels[int(key)] = {"read": (lambda a, b, _d=d: _d[a:b]), "n_frames": int(d.shape[0]),
                                 "snap": snaps[int(key)]}
         prod = sb.build_spot_shoeboxes(record["ingest"]["spots_df"], panels, progress=progress, **kw)
@@ -385,8 +386,9 @@ def build_shoeboxes_for_project(project_path, record=None, progress=None, **kw) 
         for f in files:
             f.close()
     prod["meta"]["inputs"] = {"kind": "ingest", "n_spots": int(len(record["ingest"]["spots_df"]))}
-    project.write_solve_cell_viz(project_path, "spot_shoeboxes", meta=prod["meta"],
-                                 tables=prod["tables"], arrays=prod["arrays"])
+    if write:
+        project.write_solve_cell_viz(project_path, "spot_shoeboxes", meta=prod["meta"],
+                                     tables=prod["tables"], arrays=prod["arrays"])
     return prod
 
 
@@ -472,8 +474,7 @@ def build_frame_patches(ingest_meta: dict, masks: dict, stride: int = 8, progres
     """Block-max background-subtracted cell signal of EVERY in-window frame of each
     panel (``frame_patches`` product) so omega playback needs no raw files. Reads the
     source files named in ``ingest_meta``; ``masks`` is ``{panel_id: bool (rows, cols)}``."""
-    import h5py
-    import hdf5plugin  # noqa: F401
+    from .frame_source import open_frames
     from . import frame_patch as fp, shoeboxes as sb
     snaps = ga.snapshots_from_ingest_meta(ingest_meta)
     arrays, rows, clim, files = {}, [], {}, []
@@ -481,8 +482,8 @@ def build_frame_patches(ingest_meta: dict, masks: dict, stride: int = 8, progres
         for n, (key, prec) in enumerate(ingest_meta["panels"].items()):
             pid = int(key)
             ld = prec["state"]["loader"]
-            f = h5py.File(ld["path"], "r"); files.append(f)
-            d = f[ld["dataset"].split()[0]]
+            f = open_frames(ld["path"], ld["dataset"]); files.append(f)    # HDF5 or TIFF series
+            d = f
             read = lambda a, b, _d=d: _d[a:b]
             bg = sb.panel_background(read, int(d.shape[0]), snaps[pid])
             idx, cells = fp.build_panel_cells(read, int(d.shape[0]), snaps[pid], (masks or {}).get(pid), stride, bg)
@@ -502,12 +503,14 @@ def build_frame_patches(ingest_meta: dict, masks: dict, stride: int = 8, progres
             "tables": {"frames": pd.DataFrame(rows)}, "arrays": arrays}
 
 
-def build_frame_patches_for_project(project_path, stride: int = 8, record=None, progress=None) -> dict:
+def build_frame_patches_for_project(project_path, stride: int = 8, record=None, progress=None,
+                                    write: bool = True) -> dict:
     from midas_gui import project
     record = record or project.read_solve_cell(project_path)
     meta = record["ingest"]["meta"]
     masks = {int(k): (record["ingest"]["panels"].get(f"panel_{int(k):02d}") or {}).get("mask") for k in meta["panels"]}
     prod = build_frame_patches(meta, masks, stride, progress)
-    project.write_solve_cell_viz(project_path, "frame_patches", meta=prod["meta"],
-                                 tables=prod["tables"], arrays=prod["arrays"])
+    if write:
+        project.write_solve_cell_viz(project_path, "frame_patches", meta=prod["meta"],
+                                     tables=prod["tables"], arrays=prod["arrays"])
     return prod

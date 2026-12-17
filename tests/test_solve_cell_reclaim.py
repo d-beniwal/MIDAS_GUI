@@ -18,11 +18,14 @@ def test_reclaim_keeps_previous_claim_when_refit_fails(monkeypatch):
     calls = {"n": 0}
     real = P.refit_domain
 
-    def flaky(h, gg, s):
-        calls["n"] += 1
-        if calls["n"] >= 2:
-            raise ValueError("the hkl are coplanar (or collinear): H is rank-deficient")
-        return real(h, gg, s)
+    def flaky(h, gg, s, classify=True):
+        # the loop's refits run with classify=False; the returned claim's fit is redone once with
+        # the classification (same hkl/g as a refit that already succeeded)
+        if not classify:
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise ValueError("the hkl are coplanar (or collinear): H is rank-deficient")
+        return real(h, gg, s, classify=classify)
 
     monkeypatch.setattr(P, "refit_domain", flaky)
     # perturb so the first refit changes UB a little and a second iteration happens
@@ -30,7 +33,7 @@ def test_reclaim_keeps_previous_claim_when_refit_fails(monkeypatch):
     ok, res = H._reclaim(r, g, avail, 0.5, 1e-3, 0.15)
     assert ok.sum() > 0 and res is not None and calls["n"] >= 1
 
-    def always(h, gg, s):
+    def always(h, gg, s, classify=True):
         raise ValueError("the hkl are coplanar (or collinear)")
 
     monkeypatch.setattr(P, "refit_domain", always)

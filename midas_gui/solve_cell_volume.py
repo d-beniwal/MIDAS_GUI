@@ -53,13 +53,13 @@ class VolumeBuildWorker(QtCore.QThread):
     def run(self):
         import traceback
         try:
-            import h5py
+            from midas_gui.solve_cell.frame_source import open_frames
             spec = rv.auto_grid({c["panel_id"]: self._snaps[c["panel_id"]] for c in self._cfgs}, self._pitch)
             files, sources = [], []
             for c in self._cfgs:
-                f = h5py.File(c["path"], "r")
+                f = open_frames(c["path"], c["dataset"])      # HDF5 dataset or TIFF series
                 files.append(f)
-                d = f[c["dataset"]]
+                d = f
                 sources.append({"snap": self._snaps[c["panel_id"]], "frames": (lambda a, b, _d=d: _d[a:b]),
                                 "mask": c.get("mask"), "n_frames": int(d.shape[0])})
             try:

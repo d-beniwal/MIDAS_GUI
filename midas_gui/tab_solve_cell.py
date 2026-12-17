@@ -877,10 +877,33 @@ class SolveCellTab(QtWidgets.QWidget):
         self._ingest_btn.setMaximumWidth(100)
         ingest_row.addWidget(self._ingest_btn)
         ingest_row.addWidget(self._ingest_params_btn)
+        # Compute back-end for the whole Solve Cell chain (solve_cell/accel.py): CPU thread budget
+        # (the CPUs box), parallel panels / worker processes by free RAM, and a GPU where it is
+        # measured faster (CUDA: background + orientation search; Apple MPS: orientation search).
+        from midas_gui.solve_cell import accel as _accel
+        self._compute_device = QtWidgets.QComboBox()
+        self._compute_device.addItems(["auto", "cpu", "cuda", "mps"])
+        _have = _accel.gpu_available()
+        for i, name in enumerate(("cuda", "mps"), start=2):
+            if not _have[name]:
+                self._compute_device.model().item(i).setEnabled(False)
+        self._compute_device.setMaximumWidth(72)
+        self._compute_device.setToolTip(
+            "Compute device for Solve Cell (ingest, indexing, steps 6-8).\n"
+            f"auto = {_accel.resolve_device('auto')} on this machine (CUDA if present, else Apple MPS, else CPU).\n"
+            "CUDA runs the background subtraction and the known-cell orientation search on the GPU;\n"
+            "MPS runs only the orientation search (it was slower than CPU threads for the background).\n"
+            "CPU results are identical to the serial code; GPU results agree to float32 rounding.\n"
+            "Panels and steps 6-8 also run several panels at once in worker processes when RAM allows.")
+        self._compute_device.currentTextChanged.connect(lambda _t: self._apply_compute())
+        self._ingest_max_workers.valueChanged.connect(lambda _v: self._apply_compute())
         ingest_row.addStretch(1)
         ingest_row.addWidget(QtWidgets.QLabel("CPUs:"))
         ingest_row.addWidget(self._ingest_max_workers)
+        ingest_row.addWidget(QtWidgets.QLabel("Device:"))
+        ingest_row.addWidget(self._compute_device)
         iv.addRow(ingest_row)
+        self._apply_compute()
         # Advisory parameter search (solve_cell/tuning.py): characterises the
         # active panel's frames and suggests the Parameters-dialog values;
         # nothing is changed until "Set suggested" is pressed.
@@ -2564,6 +2587,15 @@ class SolveCellTab(QtWidgets.QWidget):
         if mf_state is not None:
             self._material_panel.set_state(mf_state)
 
+    def _apply_compute(self) -> None:
+        """Push the Device / CPUs choice to ``solve_cell.accel`` (process-wide, read by every stage)."""
+        from midas_gui.solve_cell import accel
+        try:
+            accel.configure({"device": self._compute_device.currentText(),
+                             "workers": int(self._ingest_max_workers.value())})
+        except ValueError:
+            pass
+
     def _stage_state_widgets(self) -> dict:
         widgets = {
             "proj_dir": self._proj_ed,
@@ -2572,6 +2604,7 @@ class SolveCellTab(QtWidgets.QWidget):
             "blob_minframes": self._blob_minframes,
             "split_ratio": self._split_ratio, "gap_bridge": self._gap_bridge,
             "gap_bridge_on": self._gap_bridge_on, "ingest_max_workers": self._ingest_max_workers,
+            "compute_device": self._compute_device,
             "sector_candidates": self._sector_candidates_ed,
             "sigma_g": self._sigma_g, "min_refl": self._min_refl, "tol_override": self._tol_override,
             "index_method": self._index_method, "leftover_method": self._leftover_method,
